@@ -186,6 +186,14 @@ fn parse_values(text: &str) -> Option<HashMap<String, u128>> {
 
 type Found = Result<Option<Env>, String>;
 
+static FAILURE: OnceLock<String> = OnceLock::new();
+
+/// Why Z3 could not be run, or broke down, the first time that it did. Running out of time
+/// does not count. After this, that something was not proven says nothing about it.
+pub fn failure() -> Option<&'static String> {
+    FAILURE.get()
+}
+
 /// Answers to earlier questions, by their whole text, with the time that Z3 had. Similar
 /// programs often lead to the same question.
 static ANSWERS: LazyLock<Mutex<HashMap<String, (Found, u32)>>> = LazyLock::new(Default::default);
@@ -216,7 +224,9 @@ fn find(question: &Smt, seconds: u32) -> Found {
     // A variable may also be an argument.
     names.sort_unstable();
     names.dedup();
-    let (answer, values) = ask(text, &names, seconds)?;
+    let (answer, values) = ask(text, &names, seconds).inspect_err(|e| {
+        FAILURE.get_or_init(|| e.clone());
+    })?;
     match answer.as_str() {
         "unsat" => return Ok(None),
         "sat" => {}

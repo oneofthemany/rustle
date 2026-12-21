@@ -3,6 +3,7 @@
 use crate::arch::Arch;
 use crate::build::{self, Opt};
 use crate::objfile;
+use crate::solver;
 use crate::specs::{SPECS, Spec};
 use crate::verify::{self, Verdict};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -72,6 +73,8 @@ pub fn sweep<C: FnMut(&Accepted)>(arch: Arch, opt: Opt, threads: u64, checker: i
             }
             let (code, _) = objfile::function(&file, job.spec.name).unwrap();
             let is_proven = matches!(verify::prove(arch, &code, job.spec), Verdict::Proven);
+            // Otherwise a corruption could seem to be caught when nothing checked it.
+            assert_eq!(solver::failure(), None, "nothing can be said about {}", job.what);
             assert!(is_proven || job.flip.is_some(), "{} is not proven", job.what);
             if is_proven {
                 accepted.fetch_add(job.flip.is_some() as usize, Relaxed);
