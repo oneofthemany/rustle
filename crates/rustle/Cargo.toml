@@ -1,0 +1,11 @@
+[package]
+name = "rustle"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
+object = { version = "0.41", default-features = false, features = ["std", "read"] }
+
+[dev-dependencies]
+libc = "0.2"

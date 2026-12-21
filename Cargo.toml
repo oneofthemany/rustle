@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["crates/rustle", "crates/subjects", "crates/x86-oracle"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# The tests evaluate many expressions, which is slow without optimisation.
+[profile.dev]
+opt-level = 2

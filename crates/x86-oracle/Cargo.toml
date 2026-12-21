@@ -1,0 +1,9 @@
+[package]
+name = "x86-oracle"
+version.workspace = true
+edition.workspace = true
+
+# A separate crate because Unicorn is a large C library. `cargo test -p rustle` skips it.
+[dev-dependencies]
+rustle = { path = "../rustle" }
+unicorn-engine = { version = "2.1", default-features = false, features = ["arch_x86"] }

@@ -1,0 +1,4 @@
+[package]
+name = "subjects"
+version.workspace = true
+edition.workspace = true
