@@ -1,0 +1,93 @@
+{
+  "form_id": "f-ee1f524a",
+  "revision": 3,
+  "window": "w-35e42b73",
+  "topic_id": "d3da0c03-8b54-4577-aad1-a9393a9b13b6",
+  "status": "confirmed",
+  "priority": null,
+  "effort": "large",
+  "estimate": null,
+  "source": null,
+  "parent": null,
+  "design": "property.rs (trusted) proves that every path keeps the invariants of the loops, that the result has its property at any two positions, and that a measure gets smaller. guess.rs (not trusted) guesses invariants from sample runs. solver.rs adds hypotheses only when a counterexample violates them; a proof from fewer hypotheses is still a proof.",
+  "decisions": [
+    {
+      "question": "How thorough should the corruption sweeps be for the seven new functions? Each corrupted sort can take many seconds of proving, so a sweep of every one may take hours for each architecture; I have not measured it yet.",
+      "choice": "Chose: Full for the existing functions, a regular sample for the seven new ones",
+      "status": "decided",
+      "date": "2026-12-21"
+    },
+    {
+      "question": "The whole verify run did not finish within 115 seconds when I stopped it; the longest single function took about 30 seconds alone. How much more speed work do you want before the testing?",
+      "choice": "Chose: Only finish the change already in solver.rs, then go on to testing",
+      "status": "decided",
+      "date": "2026-12-21"
+    }
+  ],
+  "links": [],
+  "evidence": [],
+  "intent": {
+    "goal": "Add nested loops so binary search and sorting prove, at O0 and O3, on aarch64 and x86-64.",
+    "acceptance": [
+      {
+        "id": "a1",
+        "criterion": "rustle verify proves every function in the suite, including lower_bound, partition_point, binary_search, insertion_sort, insertion_sort_shift, selection_sort and bubble_sort",
+        "check": "command",
+        "how": "target/release/rustle verify ends with N of N proven"
+      },
+      {
+        "id": "a2",
+        "criterion": "Wrong searches and sorts are not proven: wrong comparisons and bounds, unsorted results, lost or duplicated elements, endless nested loops",
+        "check": "test",
+        "how": "cargo test --release -p rustle --test rejects"
+      },
+      {
+        "id": "a3",
+        "criterion": "Every newly modelled instruction matches the real aarch64 processor or QEMU on random inputs",
+        "check": "test",
+        "how": "cpu_aarch64 and x86-oracle unicorn tests"
+      },
+      {
+        "id": "a4",
+        "criterion": "No corrupted binary that is accepted misbehaves when run",
+        "check": "test",
+        "how": "The corruption sweeps, at the size agreed in the open question"
+      },
+      {
+        "id": "a5",
+        "criterion": "README describes nested loops, what is now trusted, and the limits",
+        "check": "observation"
+      }
+    ],
+    "examples": [],
+    "non_goals": [],
+    "open_questions": []
+  },
+  "context": "Carried over from the conversation before the workbench. The request: \"add nested loops next so binary search and sorting prove\". Run one function at a time, all seven new functions have proven at O0 and O3 on both architectures. Not yet done since those changes: a complete verify run, the existing test suites, new rejection tests, random tests for the new instructions (aarch64 CNT, UADDLV, UMULH, SMULH; x86-64 MUL), linked executables, planted bugs, corruption sweeps and the README.",
+  "origin": null,
+  "validation": null,
+  "sign_off": {
+    "agent": {
+      "revision": 3,
+      "digest": "12b8f4ddda2982125cb723e4df9ae3ab3421c686ca296f5e6cee921997b21481",
+      "accepted_questions": [],
+      "at": "2026-12-21T16:04:45.182Z",
+      "agent": "claude",
+      "tab": "1",
+      "window": "w-35e42b73"
+    },
+    "user": {
+      "revision": 3,
+      "digest": "12b8f4ddda2982125cb723e4df9ae3ab3421c686ca296f5e6cee921997b21481",
+      "accepted_questions": [],
+      "at": "2026-12-21T16:05:40.910Z",
+      "method": "passkey",
+      "key_id": "d9aaf212e21e2ebc",
+      "signature": "nfy51nLWll1AkQVb6/TIkSYVmeujzCQIU+jHsno1igsDKor9uwk1PPjBfLB0C+TzwzkkPfH8r1586nakjxAgBg=="
+    },
+    "reopened": []
+  },
+  "progress": null,
+  "created_at": "2026-12-21T16:03:26.877Z",
+  "updated_at": "2026-12-21T16:05:44.933Z"
+}
