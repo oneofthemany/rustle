@@ -710,8 +710,9 @@ fn wrong_sorts_are_not_proven() {
         ("str w3, [x0, x4, lsl #2]", "str w6, [x0, x4, lsl #2]", true),
         ("str w6, [x0, x4, lsl #2]", "str wzr, [x0, x4, lsl #2]", true),
         ("mov x4, x2", "str wzr, [x0, x2, lsl #2]; mov w3, wzr; mov x4, x2", true),
-        // It writes what an element holds, but one byte after it.
-        ("mov x2, #1", "mov x2, #1; ldr w9, [x0]; stur w9, [x0, #1]", true),
+        // It writes what an element holds, but one byte after it. This is at the end, since
+        // sorting would go wrong after it.
+        ("b.ne 2b", "b.ne 2b; ldr w9, [x0]; stur w9, [x0, #1]", false),
         // It changes a register that belongs to the caller.
         ("mov x2, #1", "mov x2, #1; mov x19, #0", true),
         // Accesses before the start and after the end.
@@ -724,6 +725,8 @@ fn wrong_sorts_are_not_proven() {
         // It is wrong only for one value, or for more elements than any test has.
         ("mov x4, x2", "mov x4, x2; movz w7, #0x1234, lsl #16; cmp w3, w7; cinc w3, w3, eq", false),
         ("cmp x2, x1; b.ne", "cmp w2, w1; b.ne", false),
+        // For one value, it forgets the length, and stops early.
+        ("mov x4, x2", "mov x4, x2; movz w7, #0x1234, lsl #16; cmp w3, w7; csinc x1, x1, x2, ne", false),
     ]);
     let x86 = "cmp rsi, 2; jb 9f; mov ecx, 1
         2: mov eax, dword ptr [rdi + 4*rcx]; mov rdx, rcx

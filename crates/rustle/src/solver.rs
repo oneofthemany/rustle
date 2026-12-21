@@ -409,3 +409,37 @@ pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<
     let missing = || Err("it was not decided whether this is right".to_string());
     answers.into_iter().map(|a| a.unwrap_or_else(missing)).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::Bin;
+
+    fn nothing_given() -> Given {
+        Given { always: E::bool(true), others: vec![] }
+    }
+
+    /// Z3 can't factor a product of two large primes in a second.
+    #[test]
+    fn what_is_too_hard_is_not_decided() {
+        let factor = |name: &str| E::var(name, 32).zext(64);
+        let product = E::konst(2_147_483_647 * 2_147_483_629, 64);
+        let (x, y) = (factor("x"), factor("y"));
+        let one = E::konst(1, 64);
+        let is_prime = x.bin(Bin::Mul, &y).eq(&product).and(&one.ult(&x)).and(&one.ult(&y)).not();
+        for stop in [false, true] {
+            let answers = prove_goals(&nothing_given(), std::slice::from_ref(&is_prime), 1, stop);
+            assert!(answers[0].is_err(), "stop: {stop}");
+        }
+    }
+
+    /// After one goal fails, those that were never asked about are not decided.
+    #[test]
+    fn what_is_not_asked_is_not_decided() {
+        // Each is wrong for one value of its own variable.
+        let goals: Vec<E> = (0..50).map(|i| E::var(format!("v{i}"), 64).eq(&E::konst(5, 64)).not()).collect();
+        let answers = prove_goals(&nothing_given(), &goals, 10, true);
+        assert!(answers.iter().all(|a| !matches!(a, Ok(Answer::Proven))));
+        assert!(answers.iter().any(|a| a.is_err()));
+    }
+}
