@@ -11,8 +11,9 @@ use crate::specs::Param;
 use crate::verify::Problem;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// How long Z3 may take to decide about one guess.
-const SECONDS: u32 = 10;
+/// How long Z3 may take to decide about one guess. A few of those that matter take some
+/// seconds, and more on a computer that is slow or busy.
+const SECONDS: u32 = 60;
 /// How far apart two positions may be to be written as one variable. Unrolled loops need more
 /// than 1.
 const FARTHEST: i64 = 8;

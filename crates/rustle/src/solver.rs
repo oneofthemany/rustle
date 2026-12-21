@@ -314,6 +314,8 @@ const STEP: usize = 8;
 /// For each goal, by its hash, the hashes of the others that the last proof of it used. Only a
 /// hint: it makes no difference to what is proved.
 static USED: LazyLock<Mutex<HashMap<u64, HashSet<u64>>>> = LazyLock::new(Default::default);
+/// For how many goals they are kept. After that, only for these.
+const MOST_HINTS: usize = 50_000;
 
 /// Decides about each goal whether it follows from what is given. This starts with few of the
 /// others, and adds those that a counterexample gets wrong, until there is a proof, which
@@ -363,7 +365,10 @@ pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<
         let mut env = match found {
             Ok(None) => {
                 let used = chosen[i].iter().map(|other| others[*other].hash()).collect();
-                USED.lock().unwrap().insert(key(i), used);
+                let mut hints = USED.lock().unwrap();
+                if hints.len() < MOST_HINTS || hints.contains_key(&key(i)) {
+                    hints.insert(key(i), used);
+                }
                 answers[i] = Some(Ok(Answer::Proven));
                 continue;
             }

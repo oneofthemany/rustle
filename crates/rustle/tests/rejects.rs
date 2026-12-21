@@ -127,14 +127,15 @@ fn command_rejects_a_corrupted_binary() {
             let out = out.unwrap();
             (out.status.code(), String::from_utf8(out.stdout).unwrap())
         };
-        assert_eq!(run(&file).0, Some(0));
+        let (status, text) = run(&file);
+        assert_eq!(status, Some(0), "{text}");
         let (_, start) = objfile::function(&file, "max_i32").unwrap();
         file[start + byte] ^= flip;
         let (status, text) = run(&file);
         std::fs::remove_file(&path).unwrap();
         println!("{text}");
         assert_eq!(status, Some(1));
-        assert!(text.contains("WRONG") && text.contains("23 of 24 proven"), "{text}");
+        assert!(text.contains("WRONG") && text.contains("30 of 31 proven"), "{text}");
     }
 }
 
@@ -665,6 +666,122 @@ fn branches_out_of_a_callee_are_rejected() {
         let got = rejected(meets_spec(Arch::Aarch64, &code, spec("abs_i64")));
         assert!(got.contains("in second"), "{got}");
     }
+}
+
+/// Proves the function made of `body`, then makes each change to it, which breaks it: what to
+/// replace, by what, and whether a small input shows that it is wrong. If not, it is enough
+/// that there is no proof.
+fn each_change_is_noticed(arch: Arch, name: &str, body: &str, changes: &[(&str, &str, bool)]) {
+    let verdict = |body: &str| meets_spec(arch, &assembled(arch, name, &[(name, body)], ""), spec(name));
+    proven(verdict(body));
+    std::thread::scope(|s| {
+        for (old, new, is_small) in changes {
+            let verdict = &verdict;
+            s.spawn(move || {
+                assert_eq!(body.matches(old).count(), 1, "{old} is not there once");
+                match (verdict(&body.replace(old, new)), is_small) {
+                    (Verdict::Refuted { .. }, _) => {}
+                    (Verdict::Rejected(why), false) => println!("{name} with {new} for {old}: {why}"),
+                    (Verdict::Proven, _) => panic!("{name} with {new} for {old} is wrongly proven"),
+                    (Verdict::Rejected(why), true) => panic!("{name} with {new} for {old} is only rejected: {why}"),
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn wrong_sorts_are_not_proven() {
+    let arm = "cmp x1, #2; b.lo 9f; mov x2, #1
+        2: ldr w3, [x0, x2, lsl #2]; mov x4, x2
+        3: sub x5, x4, #1; ldr w6, [x0, x5, lsl #2]; cmp w6, w3; b.ls 4f
+        str w6, [x0, x4, lsl #2]; mov x4, x5; cbnz x4, 3b
+        4: str w3, [x0, x4, lsl #2]; add x2, x2, #1; cmp x2, x1; b.ne 2b
+        9: ret";
+    each_change_is_noticed(Arch::Aarch64, "insertion_sort", arm, &[
+        // The other way around, and as signed numbers.
+        ("b.ls 4f", "b.hs 4f", true),
+        ("b.ls 4f", "b.le 4f", false),
+        // Some elements are never looked at.
+        ("mov x2, #1", "mov x2, #2", false),
+        ("cmp x1, #2", "cmp x1, #3", true),
+        // Elements get lost, or are there twice.
+        ("str w3, [x0, x4, lsl #2]", "nop", true),
+        ("str w3, [x0, x4, lsl #2]", "str w6, [x0, x4, lsl #2]", true),
+        ("str w6, [x0, x4, lsl #2]", "str wzr, [x0, x4, lsl #2]", true),
+        ("mov x4, x2", "str wzr, [x0, x2, lsl #2]; mov w3, wzr; mov x4, x2", true),
+        // It writes what an element holds, but one byte after it.
+        ("mov x2, #1", "mov x2, #1; ldr w9, [x0]; stur w9, [x0, #1]", true),
+        // It changes a register that belongs to the caller.
+        ("mov x2, #1", "mov x2, #1; mov x19, #0", true),
+        // Accesses before the start and after the end.
+        ("cbnz x4, 3b", "b 3b", true),
+        ("cmp x2, x1; b.ne 2b", "cmp x2, x1; b.ls 2b", true),
+        // It never ends: the outer loop, the inner one, or only for one value.
+        ("add x2, x2, #1", "nop", false),
+        ("mov x4, x5; cbnz", "cbnz", false),
+        ("mov x4, x2", "mov x4, x2; movz w7, #0x1234, lsl #16; 8: cmp w3, w7; b.eq 8b", false),
+        // It is wrong only for one value, or for more elements than any test has.
+        ("mov x4, x2", "mov x4, x2; movz w7, #0x1234, lsl #16; cmp w3, w7; cinc w3, w3, eq", false),
+        ("cmp x2, x1; b.ne", "cmp w2, w1; b.ne", false),
+    ]);
+    let x86 = "cmp rsi, 2; jb 9f; mov ecx, 1
+        2: mov eax, dword ptr [rdi + 4*rcx]; mov rdx, rcx
+        3: mov r8d, dword ptr [rdi + 4*rdx - 4]; cmp r8d, eax; jbe 4f
+        mov dword ptr [rdi + 4*rdx], r8d; dec rdx; jne 3b
+        4: mov dword ptr [rdi + 4*rdx], eax; inc rcx; cmp rcx, rsi; jne 2b
+        9: ret";
+    each_change_is_noticed(Arch::X86_64, "insertion_sort", x86, &[
+        ("jbe 4f", "jae 4f", true),
+        ("jbe 4f", "jle 4f", false),
+        ("mov ecx, 1", "mov ecx, 2", false),
+        ("mov dword ptr [rdi + 4*rdx], eax", "nop", true),
+        ("mov dword ptr [rdi + 4*rdx], r8d", "mov dword ptr [rdi + 4*rdx], eax", true),
+        ("dec rdx; jne 3b", "dec rdx; jmp 3b", true),
+        ("inc rcx", "nop", false),
+        ("cmp rcx, rsi", "cmp ecx, esi", false),
+    ]);
+}
+
+#[test]
+fn wrong_searches_are_not_proven() {
+    let arm = "mov x3, #0; mov x4, x1
+        2: cmp x3, x4; b.hs 4f; sub x5, x4, x3; add x5, x3, x5, lsr #1
+        ldr w6, [x0, x5, lsl #2]; cmp w6, w2; b.hs 3f
+        add x3, x5, #1; b 2b
+        3: mov x4, x5; b 2b
+        4: mov x0, x3; ret";
+    each_change_is_noticed(Arch::Aarch64, "lower_bound", arm, &[
+        // After those that are equal, as signed numbers, and the other way around.
+        ("b.hs 3f", "b.hi 3f", true),
+        ("b.hs 3f", "b.ge 3f", false),
+        ("b.hs 3f", "b.ls 3f", true),
+        // One too far to each side.
+        ("mov x4, x5", "subs x4, x5, #1; csel x4, x4, xzr, hs", true),
+        ("add x3, x5, #1", "add x3, x5, #2", true),
+        ("mov x4, x1", "add x4, x1, #1", true),
+        ("mov x0, x3", "add x0, x3, #1", true),
+        // It stops early, or never.
+        ("cmp x3, x4", "add x7, x3, #1; cmp x7, x4", true),
+        ("add x3, x5, #1", "mov x3, x5", false),
+        // It is wrong only for one value, or for more elements than any test has.
+        ("mov x3, #0", "mov x3, #0; movz w7, #0x1234, lsl #16; cmp w2, w7; csel x1, xzr, x1, eq", false),
+        ("mov x4, x1", "mov w4, w1", false),
+    ]);
+    let x86 = "xor eax, eax
+        2: cmp rax, rsi; jae 4f; mov rcx, rsi; sub rcx, rax; shr rcx; add rcx, rax
+        cmp dword ptr [rdi + 4*rcx], edx; jae 3f
+        lea rax, [rcx + 1]; jmp 2b
+        3: mov rsi, rcx; jmp 2b
+        4: ret";
+    each_change_is_noticed(Arch::X86_64, "lower_bound", x86, &[
+        ("jae 3f", "ja 3f", true),
+        ("jae 3f", "jge 3f", false),
+        ("lea rax, [rcx + 1]", "lea rax, [rcx + 2]", true),
+        ("lea rax, [rcx + 1]", "mov rax, rcx", false),
+        ("xor eax, eax", "xor eax, eax; inc rsi", true),
+        ("xor eax, eax", "xor eax, eax; mov esi, esi", false),
+    ]);
 }
 
 /// A callee that is wrong for one element, in a loop.

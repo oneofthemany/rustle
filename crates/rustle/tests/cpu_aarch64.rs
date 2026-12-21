@@ -287,6 +287,9 @@ fn instructions_match_the_processor() {
         ("variable shift", 0x7fe0_f000, 0x1ac0_2000, true),
         ("division", 0x7fe0_fc00, 0x1ac0_0800, true),
         ("multiply and add", 0x7fe0_0000, 0x1b00_0000, true),
+        ("high half of a product", 0xff60_fc00, 0x9b40_7c00, true),
+        ("vector count of bits", 0xbfff_fc00, 0x0e20_5800, false),
+        ("vector long sum of lanes", 0xbf3f_fc00, 0x2e30_3800, false),
     ];
     let check = &|seed: usize, (name, mask, value, allow_31): (&str, u32, u32, bool)| {
         let page = Page::new();
@@ -504,22 +507,24 @@ fn accepted_corruptions_are_harmless(opt: Opt) {
                 assert!(free + 16 <= start + 512);
                 let mut want = [0xa5u8; 512];
                 want.iter().enumerate().for_each(|(i, b)| unsafe { (start as *mut u8).add(i).write_volatile(*b) });
-                for ((_, at, before), after) in case.memory.iter().zip(case.memory_after()) {
-                    let from = (at - start) as usize;
-                    want[from..from + after.len()].copy_from_slice(&after);
+                for (_, at, before) in &case.memory {
                     for (i, b) in before.iter().enumerate() {
                         unsafe { (*at as *mut u8).add(i).write_volatile(*b) };
                     }
                 }
                 let mut regs: [u64; 8] = std::array::from_fn(|i| case.regs.get(i).copied().unwrap_or_else(|| rng.value()));
                 let end = page.run(&mut regs, &mut [rng.next() as u128; 8], &mut (rng.next() & 0xf << 28), sp);
-                if spec.ret != 0 {
-                    let got = if spec.ret == 32 { regs[0] as u32 as u64 } else { regs[0] };
-                    assert_eq!(got, case.result(), "{context}");
-                }
+                let result = if spec.ret == 32 { regs[0] as u32 as u64 } else { regs[0] };
                 assert_eq!(end, sp, "{context}");
                 let got: [u8; 512] = std::array::from_fn(|i| unsafe { (start as *const u8).add(i).read_volatile() });
-                assert_eq!(got, want, "memory after {context}");
+                let mut after = vec![];
+                for (_, at, before) in &case.memory {
+                    let place = (at - start) as usize..(at - start) as usize + before.len();
+                    after.push(got[place.clone()].to_vec());
+                    want[place.clone()].copy_from_slice(&got[place]);
+                }
+                assert!(case.accepts(result, &after), "{context}: from {:x?} to {result:#x}, {after:x?}", case.memory);
+                assert_eq!(got, want, "memory around it after {context}");
             }
         }
     });

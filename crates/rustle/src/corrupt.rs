@@ -25,11 +25,16 @@ struct Job<'a> {
     flip: Option<usize>,
 }
 
+/// Which bits of functions with a property are flipped, since each takes seconds to check. It
+/// has no factor in common with 8 or 32, so that every bit of a byte or instruction has its turn.
+const SAMPLE: usize = 97;
+
 /// Flips each bit of each subject at `opt` and of every function that it calls, one at a
 /// time. What Rustle still accepts is given to a checker, which should run it. There is one
 /// checker for each of `threads`, from `checker(seed)`.
 ///
-/// `RUSTLE_SWEEP_STEP=n` tries only every `n`th bit, for a quick look.
+/// `RUSTLE_SWEEP_STEP=n` tries only every `n`th bit, for a quick look. Of searches and sorts,
+/// this never tries more than every `SAMPLE`th.
 pub fn sweep<C: FnMut(&Accepted)>(arch: Arch, opt: Opt, threads: u64, checker: impl Fn(u64) -> C + Sync) {
     let step = std::env::var("RUSTLE_SWEEP_STEP").map_or(1, |n| n.parse().expect("RUSTLE_SWEEP_STEP is a number"));
     let file = &build::executable_bytes(arch, opt).unwrap();
@@ -49,10 +54,12 @@ pub fn sweep<C: FnMut(&Accepted)>(arch: Arch, opt: Opt, threads: u64, checker: i
             }));
         }
     }
-    let mut n = 0;
+    let mut counts = [0, 0];
     jobs.retain(|job| {
-        n += job.flip.is_some() as usize;
-        job.flip.is_none() || n % step == 0
+        let is_slow = job.spec.property.is_some();
+        let n = &mut counts[is_slow as usize];
+        *n += job.flip.is_some() as usize;
+        job.flip.is_none() || *n % if is_slow { step.max(SAMPLE) } else { step } == 0
     });
 
     let (next, accepted) = (AtomicUsize::new(0), AtomicUsize::new(0));

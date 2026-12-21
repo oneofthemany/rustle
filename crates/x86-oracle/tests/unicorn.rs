@@ -224,6 +224,7 @@ fn instructions_match_qemu() {
     classes.push(("movsxd".into(), one(&[0x63]), 300));
     classes.push(("shifts and rotates".into(), one(&[0xc1, 0xd1, 0xd3]), 200));
     classes.push(("not, neg, test".into(), one(&[0xf6, 0xf7]), 200));
+    classes.push(("wide multiply".into(), one(&[0xf7]), 500));
     classes.push(("inc, dec".into(), one(&[0xfe, 0xff]), 100));
     classes.push(("multiply by an immediate".into(), one(&[0x69, 0x6b]), 500));
     let two = |ops: Vec<u8>| ops.iter().map(|&o| vec![0x0f, o]).collect::<Vec<_>>();
@@ -268,7 +269,10 @@ fn instructions_match_qemu() {
             }
             code.extend(opcode);
             // ModRM, mostly naming two registers, then room for SIB, displacement and immediate.
-            let modrm = (r >> 32) as u8;
+            let mut modrm = (r >> 32) as u8;
+            if name == "wide multiply" {
+                modrm = modrm & 0xc7 | 0x20;
+            }
             if name.starts_with("push") {
                 // These have no ModRM.
             } else if memory == Memory::Lent {
@@ -341,16 +345,15 @@ fn accepted_corruptions_are_harmless(opt: Opt) {
                     Case::new(spec, round % 21, round % 3 == 0, &mut || random.next(), &mut || rng.value(), &mut place);
                 let mut want = vec![0xa5; 512];
                 uc.mem_write(LENT, &want).unwrap();
-                for ((_, at, before), after) in case.memory.iter().zip(case.memory_after()) {
+                for (_, at, before) in &case.memory {
                     uc.mem_write(*at, before).unwrap();
-                    want[(at - LENT) as usize..][..after.len()].copy_from_slice(&after);
                 }
                 for (value, r) in case.regs.iter().zip(Arch::X86_64.arg_regs()) {
                     uc.reg_write(REGS[*r], *value).unwrap();
                 }
                 uc.mem_write(TOP, &DONE.to_le_bytes()).unwrap();
                 uc.reg_write(R::RSP, TOP).unwrap();
-                if let Err(e) = uc.emu_start(PROGRAM + accepted.address, DONE, 0, 20_000) {
+                if let Err(e) = uc.emu_start(PROGRAM + accepted.address, DONE, 0, 1_000_000) {
                     panic!("QEMU fails with {e:?} on {context}");
                 }
                 assert_eq!(uc.reg_read(R::RIP).unwrap(), DONE, "{context}");
@@ -358,11 +361,16 @@ fn accepted_corruptions_are_harmless(opt: Opt) {
                 for r in Arch::X86_64.callee_saved().iter().filter(|r| **r != 4) {
                     assert_eq!(uc.reg_read(REGS[*r]).unwrap(), before[*r], "{:?} after {context}", REGS[*r]);
                 }
-                if spec.ret != 0 {
-                    let got = uc.reg_read(R::RAX).unwrap() as u128 & ((1 << spec.ret) - 1);
-                    assert_eq!(got, case.result() as u128, "{context}");
+                let result = (uc.reg_read(R::RAX).unwrap() as u128 & ((1 << spec.ret) - 1)) as u64;
+                let got = uc.mem_read_as_vec(LENT, 512).unwrap();
+                let mut after = vec![];
+                for (_, at, before) in &case.memory {
+                    let place = (at - LENT) as usize..(at - LENT) as usize + before.len();
+                    after.push(got[place.clone()].to_vec());
+                    want[place.clone()].copy_from_slice(&got[place]);
                 }
-                assert_eq!(uc.mem_read_as_vec(LENT, 512).unwrap(), want, "memory after {context}");
+                assert!(case.accepts(result, &after), "{context}: from {:x?} to {result:#x}, {after:x?}", case.memory);
+                assert_eq!(got, want, "memory around it after {context}");
             }
         }
     });

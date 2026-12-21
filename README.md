@@ -51,7 +51,8 @@ It also uses memory safely:
 
 A proof assumes what Rust guarantees about references: they are aligned, not null, at most
 `isize::MAX` bytes, and a mutable one overlaps no other. It also assumes that the stack has
-room for the frame, and that nothing that the caller passes is in that frame.
+room for the frame, that the stack pointer is aligned as the calling convention says, and that
+nothing that the caller passes is in that frame.
 
 ### Calls
 
@@ -73,14 +74,33 @@ far. Then Z3 proves by induction that it always holds, and that the
 result follows. The samples and guesses are not trusted, since a bad one only means that there
 is no proof. Then Rustle also looks for a counterexample among some short lengths.
 
+### Searches, sorting and nested loops
+
+Some functions are easier to describe by what is true in the end than by a formula for the
+result. Their specs have a `Property`: a search returns the right position in a sorted slice,
+and a sort leaves every two elements in order and each value as often as before.
+
+Such a function may have several loops, also inside of each other. Each loop gets an
+invariant about positions: how they compare, which ranges of elements are at most or at least
+some value, which are sorted, and that no value got lost. Z3 proves for every path from one
+loop to the next that the invariants hold again, for any two positions and any value. It also
+proves that the loops end: on every such path, a list of positions gets smaller, compared from
+its first entry on.
+
+`guess.rs` finds the invariants from sample runs and is not trusted. `property.rs` does the proof.
+
 What is trusted: the specs, the instruction semantics in `crates/rustle/src/arch`, the
-symbolic executor with its calls, the induction in `loops.rs`, the ELF reader (`object`), the x86 decoder (`iced-x86`), and Z3.
+symbolic executor with its calls, the induction in `loops.rs` and `property.rs`, how
+`solver.rs` asks its questions, the ELF reader (`object`), the x86 decoder (`iced-x86`), and Z3.
 
 ## Limits
 
-- Loops have to go through slices one element at a time, from the start, as `Fold` and
-  `writes` in `specs.rs` describe. Unrolled loops and early exits are fine. Nested loops,
-  binary searches and loops from both ends are not.
+- Without a `Property`, loops have to go through slices one element at a time, from the start,
+  as `Fold` and `writes` in `specs.rs` describe. Unrolled loops and early exits are fine.
+- With a `Property`, a function takes one slice of 32-bit integers, first, and compares
+  unsigned. The invariants that Rustle can guess fit binary searches and simple sorts in
+  place. Others, such as quicksort, heapsort or a merge, have not been tried. Neither have the
+  sorts of the standard library.
 - SIMD is what `rustc` uses by default: NEON, and SSE2 but not AVX. Only integer moves,
   addition, subtraction and bitwise logic are modelled, not comparison, minimum or widening.
   A result that is split over lanes has to be a sum.
