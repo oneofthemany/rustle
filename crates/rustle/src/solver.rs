@@ -311,9 +311,9 @@ pub struct Given {
 /// How many of the others are added at a time.
 const STEP: usize = 8;
 
-/// For each goal, by its hash and that of what is always given, the hashes of the others that
-/// a proof of it used. Only a hint: it makes no difference to what is proved.
-static USED: LazyLock<Mutex<HashMap<(u64, u64), HashSet<u64>>>> = LazyLock::new(Default::default);
+/// For each goal, by its hash, the hashes of the others that the last proof of it used. Only a
+/// hint: it makes no difference to what is proved.
+static USED: LazyLock<Mutex<HashMap<u64, HashSet<u64>>>> = LazyLock::new(Default::default);
 
 /// Decides about each goal whether it follows from what is given. This starts with few of the
 /// others, and adds those that a counterexample gets wrong, until there is a proof, which
@@ -321,7 +321,7 @@ static USED: LazyLock<Mutex<HashMap<(u64, u64), HashSet<u64>>>> = LazyLock::new(
 /// If `stop`, the rest is left undecided after the first goal that fails.
 pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<Result<Answer, String>> {
     let Given { always, others } = given;
-    let key = |i: usize| (goals[i].hash(), always.hash());
+    let key = |i: usize| goals[i].hash();
     let mut chosen: Vec<Vec<usize>> = (0..goals.len())
         .map(|i| {
             let used = USED.lock().unwrap();
