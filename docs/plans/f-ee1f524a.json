@@ -87,7 +87,39 @@
     },
     "reopened": []
   },
-  "progress": null,
+  "progress": {
+    "state": "built_awaiting_check",
+    "basis": "Topic d3da0c03. Built and tested with rustc 1.99.1. Uncommitted: README.md, crates/rustle/src/corrupt.rs, crates/rustle/src/solver.rs. Nothing is left to build. Known limits: x86-64 is compared with QEMU only, not a real processor; the seven new functions are sampled at every 97th bit (d-a4e10d18); clippy cannot build the x86-oracle crate here, since the container has no libclang.",
+    "topic_id": "d3da0c03-8b54-4577-aad1-a9393a9b13b6",
+    "at": "2026-12-21T19:22:53.697Z",
+    "criteria": [
+      {
+        "id": "a1",
+        "met": true,
+        "how": "target/release/rustle verify on the final code: 173 of 173 proven, exit 0, with all seven new functions at O0 and O3 on both architectures. The four linked executables: 163 of 163 proven. Evidence ev_34cccc306c91d3ee60ead65b15b1fcec7a234a2a67cb31d5c4371fc3d8f744c3."
+      },
+      {
+        "id": "a2",
+        "met": true,
+        "how": "cargo test --release -p rustle --test rejects on the final code: 42 of 42 pass, including the wrong searches and sorts on both architectures. Evidence ev_ab62edcc80505ba3cb7ec0f6df1e64db687c0f50a9d6c895e37aa9cb4ce7531b. Each of 14 bugs planted in copies of the proof code made a test fail, four of them only after tests were added or corrected (ev_e2f1edf7b63ab26a04c99af0f458eb8d3ea9f221548bc36b19f4bbefdefd83a0)."
+      },
+      {
+        "id": "a3",
+        "met": true,
+        "how": "cpu_aarch64 without sweeps: 6 of 6 pass against this processor. x86-oracle without sweeps: 2 of 2 pass against QEMU. Both include the newly modelled instructions. Evidence ev_ab62edcc80505ba3cb7ec0f6df1e64db687c0f50a9d6c895e37aa9cb4ce7531b."
+      },
+      {
+        "id": "a4",
+        "met": true,
+        "how": "All six corruption sweeps passed, run in parts: 114,736 corruptions tried, of which Rustle still proved 17,796 correct, and all of those behaved correctly when run. aarch64: 44,733 at O0, 12,670 at O3, 1,376 at O3 without SIMD (ev_34cccc306c91d3ee60ead65b15b1fcec7a234a2a67cb31d5c4371fc3d8f744c3). x86-64: 39,296 at O0 (ev_e1f9d0302dd26bd451f095202b8ccd0b1e47a5f7acef3ba4a7087f28c1ff3630), 11,917 and 4,744 at O3. Every bit of the existing functions, every 97th of the new ones and what they call."
+      },
+      {
+        "id": "a5",
+        "met": true,
+        "how": "README.md has a section on searches, sorting and nested loops, names property.rs and how solver.rs asks its questions among what is trusted, and has updated limits, sweep options and measured sweep times."
+      }
+    ]
+  },
   "created_at": "2026-12-21T16:03:26.877Z",
   "updated_at": "2026-12-21T16:05:44.933Z"
 }

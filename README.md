@@ -128,9 +128,12 @@ cargo test -p x86-oracle  # x86-64 semantics against QEMU (needs CMake and libcl
   states, and the registers, flags and memory that are compared have to match.
 - **Corruption**: the subjects are linked into an executable, and each bit of each of them, and
   of every function that it calls, is flipped in turn. Where Rustle still finds the code
-  correct, the processor or QEMU has to agree, on random slices too. These take
-  about 20 minutes for each architecture.
+  correct, the processor or QEMU has to agree, on random slices too. With 20
+  processors, these take about 50 minutes for aarch64 and two hours for x86-64.
   `-- --skip accepted` leaves them out, and `RUSTLE_SWEEP_STEP=101` tries only every 101st bit.
+  `RUSTLE_SWEEP_PART=1/16` does the first of 16 parts, which together are the whole. Of
+  searches and sorts, and what they call, only every 97th bit is flipped, since each proof
+  takes seconds. If Z3 breaks down, the test fails, since nothing was checked then.
 - **Rejection**: hand-written wrong code has to fail for the right reason.
 
 The x86-64 semantics have not been compared with a real x86-64 processor.

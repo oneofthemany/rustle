@@ -153,15 +153,20 @@ fn talk(
         from.read_to_string(&mut values)
     };
     let talked = talk();
-    let answer = answer.trim().to_string();
-    if answer == "timeout" {
-        return Ok((answer, String::new()));
-    }
+    understand(answer.trim(), values.trim_end(), talked.is_ok())
+}
+
+/// What Z3 said: its answer, and what came after it.
+fn understand(answer: &str, rest: &str, is_complete: bool) -> Result<(String, String), String> {
     // Z3 goes on after an error, so an answer near one means nothing.
-    let error = answer.contains("(error") || values.contains("(error");
-    match values.trim_end().strip_suffix("done") {
-        Some(values) if talked.is_ok() && !error => Ok((answer, values.to_string())),
-        _ => Err(format!("Z3 failed: {answer}{values}")),
+    let error = answer.contains("(error") || rest.contains("(error");
+    // Its time can also run out between the answer and its end. That is not a clear answer.
+    if !error && (answer == "timeout" || rest.ends_with("timeout")) {
+        return Ok(("timeout".into(), String::new()));
+    }
+    match rest.strip_suffix("done") {
+        Some(values) if is_complete && !error => Ok((answer.into(), values.into())),
+        _ => Err(format!("Z3 failed: {answer} {rest}")),
     }
 }
 
@@ -427,6 +432,25 @@ mod tests {
 
     fn nothing_given() -> Given {
         Given { always: E::bool(true), others: vec![] }
+    }
+
+    #[test]
+    fn only_a_complete_answer_counts() {
+        let answer = |answer, rest, is_complete| understand(answer, rest, is_complete).map(|(answer, _)| answer);
+        assert_eq!(answer("unsat", "done", true).unwrap(), "unsat");
+        assert_eq!(answer("timeout", "", false).unwrap(), "timeout");
+        assert_eq!(answer("unsat", "done\ntimeout", true).unwrap(), "timeout");
+        assert_eq!(answer("unsat", "timeout", true).unwrap(), "timeout");
+        for (first, rest, is_complete) in [
+            ("unsat", "", true),
+            ("unsat", "done", false),
+            ("unsat", "(error \"no\")\ndone", true),
+            ("(error \"no\")", "unsat\ndone", true),
+            ("unsat", "(error \"no\")\ntimeout", true),
+            ("", "", true),
+        ] {
+            assert!(answer(first, rest, is_complete).is_err(), "{first} {rest}");
+        }
     }
 
     /// Z3 can't factor a product of two large primes in a second.
