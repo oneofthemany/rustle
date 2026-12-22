@@ -135,7 +135,7 @@ fn command_rejects_a_corrupted_binary() {
         std::fs::remove_file(&path).unwrap();
         println!("{text}");
         assert_eq!(status, Some(1));
-        assert!(text.contains("WRONG") && text.contains("30 of 31 proven"), "{text}");
+        assert!(text.contains("WRONG") && text.contains("31 of 32 proven"), "{text}");
     }
 }
 

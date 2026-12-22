@@ -675,3 +675,20 @@ pub fn explain(p: &Problem, path: &Path, env: &Env) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_parent_is_half_way_back() {
+        for (child, up) in [(1, 0), (2, 0), (3, 1), (4, 1), (5, 2), (6, 2), (100, 49)] {
+            assert_eq!(parent(&E::konst(child, 64)).as_const(), Some(up), "the parent of {child}");
+        }
+    }
+
+    #[test]
+    fn the_first_of_a_heap_is_its_largest() {
+        assert!(top_is_proven(), "Z3 does not prove the step of the induction behind top_of");
+    }
+}
