@@ -94,6 +94,8 @@ pub enum Fact {
     Less(Term, Term),
     /// The two differ by a multiple of 2.
     SameParity(Term, Term),
+    /// The first is where the first child of the second is in a heap: twice it, plus 1.
+    Child(Term, Term),
     /// Every element from `from` to before `to` is in this order to `value`, if `positive`
     /// is above 0.
     Range { from: Term, to: Term, positive: Option<Term>, order: Order, value: Value },
@@ -245,6 +247,7 @@ impl Fact {
             Fact::AtMost(a, b) => at_most(&value(a), &value(b)),
             Fact::Less(a, b) => value(a).slt(&value(b)),
             Fact::SameParity(a, b) => value(a).sub(&value(b)).tidy_sum().bit(0).not(),
+            Fact::Child(a, b) => value(a).eq(&value(b).add(&value(b)).add(&E::konst(1, 64))),
             Fact::Range { from, to, positive, order, value: other } => {
                 let (it, other) = ((view.at)(p), other.value(view));
                 let right = match order {
@@ -495,8 +498,11 @@ fn task(p: &Problem, from: &Start, path: &Path, heads: &[Head], measured: bool) 
         End::Cut(pc) => {
             let to = heads.iter().position(|h| h.pc == *pc).ok_or("a path ends at an unknown place")?;
             let head = &heads[to];
-            let vars: Option<Vec<E>> = head.vars.iter().map(|v| v.choose(call, &path.state)).collect();
-            let mut vars = vars.ok_or("a variable of the loop is gone")?;
+            let mut vars = vec![];
+            for v in &head.vars {
+                let gone = || format!("a variable of the loop at {} is gone: {v:?}", p.describe(head.pc));
+                vars.push(v.choose(call, &path.state).ok_or_else(gone)?);
+            }
             vars.extend(head.fixed.iter().cloned());
             let view = View { call, vars, at: change.after, extra };
             for (i, (loc, shape)) in head.shapes.iter().enumerate() {
@@ -558,6 +564,11 @@ fn task(p: &Problem, from: &Start, path: &Path, heads: &[Head], measured: bool) 
 }
 
 /// The paths from the function's start, or from a head, to where they are cut.
+/// The state that the paths from `head` start in.
+pub fn start_state(p: &Problem, head: &Head) -> crate::arch::State {
+    start(p, Some(head)).state
+}
+
 pub fn paths_from(p: &Problem, head: Option<&Head>, cuts: &BTreeSet<u64>) -> Result<Vec<Path>, Halt> {
     let from = start(p, head);
     p.run((from.pc, from.state), Loops::Cut(cuts))

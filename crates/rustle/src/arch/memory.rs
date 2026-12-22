@@ -89,6 +89,12 @@ impl Lent {
         })
     }
 
+    /// Whether a variable whose name satisfies `test` is in an address or value that was
+    /// written or read.
+    pub fn mentions(&self, test: &dyn Fn(&str) -> bool) -> bool {
+        self.writes.iter().any(|(at, value)| at.mentions(test) || value.mentions(test)) || self.reads.iter().any(|(at, _)| at.mentions(test))
+    }
+
     /// The address of every byte that was written.
     pub fn written(&self) -> Vec<E> {
         let bytes = |(at, value): &(E, E)| {

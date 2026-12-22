@@ -69,6 +69,8 @@ fn verify(files: &[&str], only: Option<&str>) -> Result<bool, String> {
     // Every proof is independent of the others, so they can run at the same time.
     type Job<'a> = Box<dyn Fn() -> Option<Verdict> + Send + Sync + 'a>;
     let mut jobs: Vec<(&str, String, Job)> = vec![];
+    // How long each job may take, roughly: the bytes of code that it proves.
+    let mut sizes: Vec<usize> = vec![];
     for spec in SPECS.iter().filter(|s| only.is_none_or(|name| s.name == name)) {
         let mut found = vec![];
         for (name, arch, opt, file) in &binaries {
@@ -79,10 +81,14 @@ fn verify(files: &[&str], only: Option<&str>) -> Result<bool, String> {
                 Ok((code, _)) => {
                     let what = format!("{name:<16} meets its spec ({} bytes)", code.bytes.len());
                     let (arch, of) = (*arch, code.clone());
+                    sizes.push(code.bytes.len());
                     jobs.push((spec.name, what, Box::new(move || Some(verify::meets_spec(arch, &of, spec)))));
                     found.push((name, arch, code));
                 }
-                Err(e) => jobs.push((spec.name, name.clone(), Box::new(move || Some(Verdict::Rejected(e.clone()))))),
+                Err(e) => {
+                    sizes.push(0);
+                    jobs.push((spec.name, name.clone(), Box::new(move || Some(Verdict::Rejected(e.clone())))));
+                }
             }
         }
         for pair in found.windows(2) {
@@ -90,19 +96,24 @@ fn verify(files: &[&str], only: Option<&str>) -> Result<bool, String> {
             let what = format!("{name_a} and {name_b} agree");
             let (a, b, code_a, code_b) = (*a, *b, code_a.clone(), code_b.clone());
             // Those with loops both meet a spec that says all there is to say.
+            sizes.push(0);
             jobs.push((spec.name, what, Box::new(move || verify::agree((a, &code_a), (b, &code_b), spec))));
         }
     }
 
     let results: Vec<OnceLock<Option<Verdict>>> = jobs.iter().map(|_| OnceLock::new()).collect();
     let next = AtomicUsize::new(0);
+    // The longest first, so that none is left to run on its own at the end. They are printed
+    // in the order of the specs all the same.
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(sizes[*i]));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
                 loop {
-                    let i = next.fetch_add(1, Relaxed);
-                    let Some((_, _, job)) = jobs.get(i) else { break };
+                    let Some(&i) = order.get(next.fetch_add(1, Relaxed)) else { break };
+                    let (_, _, job) = &jobs[i];
                     let _ = results[i].set(job());
                 }
             });

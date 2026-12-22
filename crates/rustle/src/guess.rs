@@ -6,7 +6,7 @@ use crate::cases::Case;
 use crate::exec::{End, Halt, Loops, Path};
 use crate::expr::E;
 use crate::loops::{Loc, random, read};
-use crate::property::{About, Fact, Head, Kind, Order, Scale, Shape, Term, Value, Var, is_fixed, paths_from, wrong};
+use crate::property::{About, Fact, Head, Kind, Order, Scale, Shape, Term, Value, Var, is_fixed, paths_from, start_state, wrong};
 use crate::specs::Param;
 use crate::verify::Problem;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +40,10 @@ struct Sample {
     original: Vec<u32>,
 }
 
-fn samples(p: &Problem, cuts: &BTreeSet<u64>) -> Result<Vec<Sample>, String> {
+/// Samples, and the loops of the function's own code that they go through. A loop whose every
+/// turn goes through a loop that it calls would otherwise have no head of its own.
+fn samples(p: &Problem, cuts: &BTreeSet<u64>) -> Result<(Vec<Sample>, BTreeSet<u64>), String> {
+    let mut own = BTreeSet::new();
     let mut seed = 1;
     let lens: Vec<u64> = if p.writes_memory() {
         vec![7, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 4, 8, 6, 7, 5, 8, 4, 7, 6, 8, 5, 7, 6, 8, 7, 8]
@@ -71,12 +74,19 @@ fn samples(p: &Problem, cuts: &BTreeSet<u64>) -> Result<Vec<Sample>, String> {
         seed = state ^ numbers;
         let mut known = p.assign(&case.env);
         known.entry.sample = Some(std::rc::Rc::new(known.entry.with_some_stack(&case.env)));
-        let (mut arrivals, mut first) = (vec![], true);
-        let mut observe = |pc, state: &State| {
+        let (mut arrivals, mut first, mut last) = (vec![], true, None);
+        let mut observe = |pc: u64, state: &State| {
             if cuts.contains(&pc) && !std::mem::take(&mut first) {
                 arrivals.push((pc, state.clone()));
             }
             first = false;
+            // A jump back in the function's own code, which is the first instance.
+            if pc >> 32 == 0 {
+                if last.is_some_and(|l| pc <= l) {
+                    own.insert(pc);
+                }
+                last = Some(pc);
+            }
         };
         match known.run((0, known.entry.clone()), Loops::Known(&mut observe)) {
             Err(Halt::Garbage) => return Err("a loop depends on garbage".into()),
@@ -97,7 +107,7 @@ fn samples(p: &Problem, cuts: &BTreeSet<u64>) -> Result<Vec<Sample>, String> {
             arrivals,
         });
     }
-    Ok(all)
+    Ok((all, own))
 }
 
 impl Term {
@@ -247,7 +257,7 @@ impl Bits {
 }
 
 /// The invariant of the head at `pc`, which a path reaches in state `first`.
-fn draft(p: &Problem, samples: &[Sample], pc: u64, first: &State) -> Option<Draft> {
+fn draft(p: &Problem, samples: &[Sample], pc: u64, first: &State, unused: &BTreeSet<Loc>) -> Option<Draft> {
     let mut arrivals: Vec<Arrival> = vec![];
     for sample in samples {
         for (_, state) in sample.arrivals.iter().filter(|a| a.0 == pc) {
@@ -279,6 +289,10 @@ fn draft(p: &Problem, samples: &[Sample], pc: u64, first: &State) -> Option<Draf
     let (mut numbers, mut values) = (vec![], vec![]);
     let mut fixed: Vec<(E, Vec<i64>)> = vec![];
     for loc in locs {
+        // A sample can hold what an earlier call left there, which the path here did not write.
+        if read(first, loc).is_none() || unused.contains(&loc) {
+            continue;
+        }
         let Some(found) = arrivals.iter().map(|a| read(&a.state, loc)).collect::<Option<Vec<E>>>() else { continue };
         let mut options = vec![];
         if let Some(e) = read(first, loc).filter(is_fixed)
@@ -449,6 +463,44 @@ fn combinations(variables: &[Vec<i64>], arrivals: &[Arrival], found: &[i64]) -> 
     all
 }
 
+/// The places that hold a variable of `head` that no path from it uses: none reads it, and
+/// it is still in its place only where a path ends at this head again, returns to a caller,
+/// or leaves the loop.
+/// They are left out of the head, where they hold anything. At O0, registers keep what the
+/// last turn worked out, which gives a loop more variables than it has.
+fn unused(p: &Problem, head: &Head, paths: &[Path]) -> BTreeSet<Loc> {
+    let at_start = start_state(p, head);
+    let mut all = BTreeSet::new();
+    for (i, var) in head.vars.iter().enumerate() {
+        let name = format!("h{:x}_t{i}", head.pc);
+        let is = |n: &str| n == name;
+        let used = paths.iter().any(|path| {
+            // Back at this head, or back in a function that called this one, which keeps what
+            // it needs where the call can't change it.
+            let again = match path.end {
+                End::Cut(pc) => pc == head.pc || pc >> 32 < head.pc >> 32,
+                _ => true,
+            };
+            let in_place = |loc: Loc, value: &E| {
+                let kept = loc == var.loc && again && read(&at_start, loc).is_some_and(|v| v.same(value));
+                !kept && value.mentions(is)
+            };
+            path.cond.mentions(is)
+                || path.state.lent.mentions(&is)
+                || head.shapes.iter().any(|(loc, _)| read(&path.state, *loc).is_some_and(|v| in_place(*loc, &v)))
+        });
+        if !used {
+            all.insert(var.loc);
+        }
+    }
+    all
+}
+
+/// Whether two positions differ by more than one amount, so that one is not the other moved.
+fn differ_any(xs: &[i64], ys: &[i64]) -> bool {
+    xs.iter().zip(ys).any(|(x, y)| x - y != xs[0] - ys[0])
+}
+
 fn candidates(p: &Problem, positions: &[usize], stored: Vec<Term>, values: &[Value], arrivals: &[Arrival], halves: bool) -> Vec<Candidate> {
     let mut all = vec![];
     let mut push = |fact, covers| all.push(Candidate { fact, covers, alive: true });
@@ -482,6 +534,14 @@ fn candidates(p: &Problem, positions: &[usize], stored: Vec<Term>, values: &[Val
             }
             if !a.vars.is_empty() && xs.iter().zip(ys).all(|(x, y)| x + 1 < *y) {
                 push(Fact::Less(a.and(1), b.clone()), None);
+            }
+            // Where a heap's first child is, which no sum or difference says.
+            if a.vars.len() == 1 && b.vars.len() == 1 && a.len == 0 && b.len == 0 && b.plus == 0 && differ_any(xs, ys) {
+                for c in [0, 1, -1] {
+                    if xs.iter().zip(ys).all(|(x, y)| x + c == 2 * y + 1) {
+                        push(Fact::Child(a.and(c), b.clone()), None);
+                    }
+                }
             }
             let differ = || xs.iter().zip(ys).any(|(x, y)| x - y != xs[0] - ys[0]);
             for odd in [0, 1] {
@@ -630,7 +690,11 @@ fn candidates(p: &Problem, positions: &[usize], stored: Vec<Term>, values: &[Val
                 if holds && covers.any() && !heaps.contains(&covers.words) {
                     heaps.push(covers.words.clone());
                     let fact = Fact::Heap { from: from.clone(), to: to.clone(), hole: hole.0.cloned() };
-                    push(fact, Some((Says::Heap, covers.words)));
+                    // From 0 and without a hole, it says the first is the largest, which those
+                    // with holes don't, though between them they cover as much.
+                    let top = hole.0.is_none() && from.vars.is_empty() && from.len == 0 && from.plus == 0;
+                    let covers = if top { None } else { Some((Says::Heap, covers.words)) };
+                    push(fact, covers);
                 }
             }
         }
@@ -670,8 +734,14 @@ fn candidates(p: &Problem, positions: &[usize], stored: Vec<Term>, values: &[Val
 /// Finds an invariant for each loop, starting with the one at `at`, and where to cut paths.
 pub fn invariants(p: &Problem, at: u64) -> Result<(Vec<Head>, BTreeSet<u64>), String> {
     let mut cuts = BTreeSet::from([at]);
+    // For each head, the places that no path from it uses.
+    let mut left_out: BTreeMap<u64, BTreeSet<Loc>> = BTreeMap::new();
     'again: loop {
-        let samples = samples(p, &cuts)?;
+        let (samples, own) = samples(p, &cuts)?;
+        if !own.is_subset(&cuts) {
+            cuts.extend(own);
+            continue 'again;
+        }
         let mut drafts: Vec<Draft> = vec![];
         let mut from_start: Option<Vec<Path>> = None;
         let mut rounds = 0;
@@ -697,13 +767,50 @@ pub fn invariants(p: &Problem, at: u64) -> Result<(Vec<Head>, BTreeSet<u64>), St
                     Err(_) => return Err("it has too many paths".into()),
                 },
             };
+            if let Some(h) = from {
+                let head = &drafts[h].head;
+                let found = unused(p, head, &paths);
+                let known = left_out.entry(head.pc).or_default();
+                if !found.is_subset(known) {
+                    if std::env::var_os("RUSTLE_TRACE").is_some() {
+                        eprintln!("unused at {}: {found:?}", p.describe(head.pc));
+                    }
+                    known.extend(found);
+                    continue 'again;
+                }
+            }
             for path in &paths {
                 if let End::Cut(pc) = path.end
                     && drafts.iter().all(|d| d.head.pc != pc)
                 {
                     let pattern = || format!("found no pattern in the loop at {}", p.describe(pc));
                     dirty.push(Some(drafts.len()));
-                    drafts.push(draft(p, &samples, pc, &path.state).ok_or_else(pattern)?);
+                    let none = BTreeSet::new();
+                    let mut d = draft(p, &samples, pc, &path.state, left_out.get(&pc).unwrap_or(&none)).ok_or_else(pattern)?;
+                    // What the head's paths don't use is better left out before guessing about it.
+                    let mine = match paths_from(p, Some(&d.head), &cuts) {
+                        Ok(paths) => paths,
+                        Err(Halt::Loop(pc)) => {
+                            cuts.insert(pc);
+                            continue 'again;
+                        }
+                        Err(_) => return Err("it has too many paths".into()),
+                    };
+                    let found = unused(p, &d.head, &mine);
+                    let known = left_out.entry(pc).or_default();
+                    if !found.is_subset(known) {
+                        if std::env::var_os("RUSTLE_TRACE").is_some() {
+                            eprintln!("unused at {}: {found:?}", p.describe(pc));
+                        }
+                        known.extend(found);
+                        continue 'again;
+                    }
+                    d.paths = Some(mine);
+                    if std::env::var_os("RUSTLE_TRACE").is_some() {
+                        let alive = d.candidates.iter().filter(|c| c.alive).count();
+                        eprintln!("draft {} at {}: vars {:?}, {alive} guesses", drafts.len(), p.describe(pc), d.head.vars);
+                    }
+                    drafts.push(d);
                 }
             }
             let mut changed = BTreeSet::new();
@@ -714,12 +821,9 @@ pub fn invariants(p: &Problem, at: u64) -> Result<(Vec<Head>, BTreeSet<u64>), St
                 if std::env::var_os("RUSTLE_TRACE").is_some() {
                     let place = from.map_or("start".into(), |h| p.describe(heads[h].pc));
                     eprintln!("round {rounds}, from {place}, {} paths, {:.1} s: wrong {bad:?}", paths.len(), began.elapsed().as_secs_f64());
-                    for (h, head) in heads.iter().enumerate() {
-                        eprintln!("  head {h} at {}: {} facts", p.describe(head.pc), head.facts.len());
-                        if bad.iter().any(|b| matches!(b, About::Fact(i, _) | About::Shape(i, _) if *i == h)) {
-                            for (i, fact) in head.facts.iter().enumerate() {
-                                eprintln!("    {i}: {fact:?}");
-                            }
+                    for b in &bad {
+                        if let About::Fact(h, i) = b {
+                            eprintln!("  wrong at head {h} ({}): {:?}", p.describe(heads[*h].pc), heads[*h].facts[*i]);
                         }
                     }
                 }
