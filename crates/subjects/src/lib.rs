@@ -310,6 +310,41 @@ pub extern "C" fn heapsort(v: &mut [u32]) {
     }
 }
 
+/// Moves the middle element to where it belongs, with the smaller ones before it and the others
+/// after it, and says where that is.
+fn partition(v: &mut [u32]) -> usize {
+    let last = v.len() - 1;
+    v.swap(v.len() / 2, last);
+    let pivot = v[last];
+    let mut store = 0;
+    for i in 0..last {
+        if v[i] < pivot {
+            v.swap(i, store);
+            store += 1;
+        }
+    }
+    v.swap(store, last);
+    store
+}
+
+/// Sorts by splitting around the middle element. It calls itself for the shorter part and goes
+/// round again for the longer one, so that it is never more than about 64 calls deep.
+#[unsafe(no_mangle)]
+pub extern "C" fn quicksort(mut v: &mut [u32]) {
+    while v.len() > 1 {
+        let middle = partition(v);
+        let (left, right) = core::mem::take(&mut v).split_at_mut(middle);
+        let right = &mut right[1..];
+        if left.len() < right.len() {
+            quicksort(left);
+            v = right;
+        } else {
+            quicksort(right);
+            v = left;
+        }
+    }
+}
+
 /// Sorts by moving the greatest of what is left to the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn bubble_sort(v: &mut [u32]) {

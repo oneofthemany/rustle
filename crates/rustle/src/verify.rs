@@ -45,7 +45,10 @@ impl<'a> Problem<'a> {
         let call = Call::unknown(spec);
         let mut entry = entry_state(arch, &call, prefix);
         entry.program = code.program.clone();
-        let instances = Rc::new(RefCell::new(Instances::new(code)));
+        let mut instances = Instances::new(code);
+        // Only the proof of a property knows what such a call does.
+        instances.contract = spec.property.is_some();
+        let instances = Rc::new(RefCell::new(instances));
         Problem { arch, code, instances, spec, call, entry }
     }
 
@@ -73,6 +76,10 @@ impl<'a> Problem<'a> {
     /// Whether a path ends in a correct return to the caller, apart from the result.
     pub fn behaves(&self, path: &Path) -> E {
         let End::Return { valid } = &path.end else { return E::bool(false) };
+        // Only the proof of a property knows what a call of the function to itself does.
+        if self.spec.property.is_none() && !path.state.recursions.is_empty() {
+            return E::bool(false);
+        }
         let (end, entry) = (&path.state, &self.entry);
         let ok = self.arch.callee_saved().iter().fold(valid.clone(), |ok, &r| ok.and(&end.regs[r].eq(&entry.regs[r])));
         self.arch.callee_saved_vectors().fold(ok, |ok, r| {
@@ -100,9 +107,12 @@ impl<'a> Problem<'a> {
     /// What every call guarantees, as far as it matters to these paths.
     pub fn guarantees(&self, paths: &[Path]) -> E {
         let guarantees = self.call.guarantees();
+        let calls_itself = paths.iter().any(|path| !path.state.recursions.is_empty());
         // Few functions compare an address on the stack with anything.
-        if paths.iter().any(|path| self.entry.is_about_stack(&path.cond)) {
-            guarantees.and(&self.entry.frame_is_free(&self.entry.lent.regions))
+        // A function that calls itself is assumed to have more room, but only its calls need
+        // that, which `property` shows from this. Less to assume is as sound, and faster.
+        if calls_itself || paths.iter().any(|path| self.entry.is_about_stack(&path.cond)) {
+            guarantees.and(&self.entry.frame_is_free(&self.entry.lent.regions, false))
         } else {
             guarantees
         }

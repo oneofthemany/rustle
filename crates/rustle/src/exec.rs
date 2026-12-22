@@ -56,6 +56,9 @@ pub enum Halt {
 /// two places is there twice, so an offset with its number says which call it is about.
 #[derive(Default)]
 pub struct Instances {
+    /// Whether a call of the function under test to itself stands for what its spec says,
+    /// instead of being followed. Not in runs on known inputs, which follow it.
+    pub contract: bool,
     all: Vec<Instance>,
     known: HashMap<(u64, Place), usize>,
 }
@@ -76,7 +79,15 @@ const OFFSET: u64 = u32::MAX as u64;
 impl Instances {
     pub fn new(code: &Code) -> Instances {
         let root = Instance { code: Arc::new(code.clone()), back: None, depth: 0 };
-        Instances { all: vec![root], known: HashMap::new() }
+        Instances { contract: false, all: vec![root], known: HashMap::new() }
+    }
+
+    /// Whether `to` is the start of the function under test, called from its own code. Then
+    /// the call stands for what the spec says, if `contract`.
+    fn is_itself(&self, st: &State, pc: u64, to: &E) -> bool {
+        let root = &self.all[0].code;
+        let found = st.place_at(to).zip(st.program.as_ref()).and_then(|(place, program)| program.function_at(&place));
+        self.contract && st.sample.is_none() && pc >> 32 == 0 && found.is_some_and(|f| f.name == root.name && f.address == root.address)
     }
 
     /// Every function that was run, first the one under test.
@@ -197,6 +208,10 @@ pub fn run(
         let within = |to: u64| base | if code.contains(to) { to } else { OFFSET };
         // Whether an input gets to where it stops is for the solver to say.
         let next = next.and_then(|next| match next {
+            Next::Call { to, after } if instances.is_itself(&state, pc, &to) => match after {
+                Some(after) => state.call_itself(pc).map(|()| Next::Goto(base | after)),
+                None => Err(Stop::Unsupported("it jumps to its own start".into())),
+            },
             Next::Call { to, after } => instances.call(arch, &mut state, pc, &to, after).map(Next::Goto),
             Next::Back { to } => match &back {
                 Some((pc, address)) if to.same(address) => Ok(Next::Goto(*pc)),

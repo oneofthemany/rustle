@@ -234,6 +234,7 @@ pub const SPECS: &[Spec] = &[
     sorts("selection_sort"),
     sorts("bubble_sort"),
     sorts("heapsort"),
+    sorts("quicksort"),
 ];
 
 /// The arguments of a call, and the memory that they point to when it starts.
@@ -305,6 +306,14 @@ impl Call {
             fold: self.fold,
             known: Some(env.clone()),
         }
+    }
+
+    /// The same call, but on the slice of `len` elements at `start` as its first argument.
+    pub fn with_first(&self, start: &E, len: &E) -> Call {
+        let mut call = self.clone();
+        call.values[0] = start.clone();
+        call.lens[0] = len.clone();
+        call
     }
 
     pub fn params(&self) -> impl Iterator<Item = (usize, Param)> {

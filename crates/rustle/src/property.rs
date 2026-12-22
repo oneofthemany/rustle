@@ -22,7 +22,7 @@
 //! `guess` finds invariants. It is not trusted. Everything in this file is.
 
 use crate::arch::State;
-use crate::arch::memory::Lent;
+use crate::arch::memory::{Lent, Recursion, Replaced, Step};
 use crate::exec::{End, Halt, Loops, Path};
 use crate::expr::{Bin, E, Env};
 use crate::guess;
@@ -145,6 +145,77 @@ fn top_is_proven() -> bool {
             .and(&at_most_of(&up, &zero));
         let step = at_most(&zero, &up).and(&up.slt(&p)).and(&at_most_of(&p, &zero));
         matches!(solver::prove(&given.implies(&step), SECONDS), Ok(Answer::Proven))
+    })
+}
+
+/// That `count` elements at `start` are a part of the `len` at `first`, from a whole element.
+fn is_part(first: &E, len: &E, start: &E, count: &E) -> E {
+    let distance = start.sub(first);
+    let from = distance.shift(Bin::Lshr, SHIFT);
+    distance.low(SHIFT).is_zero().and(&len.ult(&from).not()).and(&len.sub(&from).ult(count).not())
+}
+
+/// Whether Z3 proves that the room on the stack that a function which calls itself assumes
+/// at its start carries over to such a call: given the caller's room, for a slice of `len`, the
+/// callee has its own, for its part of less than half of it, if the stack pointer at the call
+/// is as `call_sp_is_right` says. This is what makes the induction on the length cover the
+/// stack too.
+fn room_carries_over(arch: crate::arch::Arch) -> bool {
+    use crate::arch::memory::{self, Region, ROOM_IS_ENOUGH};
+    static PROVEN: [std::sync::OnceLock<bool>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    *PROVEN[arch as usize].get_or_init(|| {
+        let var = |name: &str| E::var(format!("room_{name}"), 64);
+        let (entry, sp, first, len, start, count) = (var("entry"), var("sp"), var("first"), var("len"), var("start"), var("count"));
+        let offset = var("offset");
+        let region = |start: &E, len: &E| [Region { start: start.clone(), size: len.shift(Bin::Shl, SHIFT), writable: true }];
+        let most = E::konst(i64::MAX as u128 / BYTES as u128, 64);
+        let wraps = E::konst(u64::MAX as u128, 64).sub(&len.shift(Bin::Shl, SHIFT)).ult(&first);
+        let frame = E::konst(memory::MAX_FRAME as u128, 64);
+        // First, for each highest bit that the length may have, that the room for a part of
+        // less than half is at least one level less, and that no room is more than 65 levels.
+        let level = E::konst(2 * memory::MAX_FRAME as u128, 64);
+        let (room, callee_room) = (memory::room_for_calls(&len), memory::room_for_calls(&count));
+        let steps_down = (1..=64).all(|bit: u32| {
+            let from = len.ult(&E::konst(1 << (bit - 1), 64)).not();
+            let to = if bit == 64 { E::bool(true) } else { len.ult(&E::konst(1 << bit, 64)) };
+            // A part is no longer than the whole, so twice its length doesn't wrap around.
+            let given = from.and(&to).and(&most.ult(&len).not()).and(&count.ult(&len)).and(&count.add(&count).ult(&len));
+            let highest = E::konst(65, 64).bin(Bin::Mul, &level);
+            let step = room.ult(&callee_room.add(&level)).not().and(&highest.ult(&room).not()).and(&highest.ult(&callee_room).not());
+            let answer = solver::prove(&given.implies(&step), SECONDS);
+            if std::env::var_os("RUSTLE_TRACE").is_some() && !matches!(answer, Ok(Answer::Proven)) {
+                eprintln!("room: no proof of the step down for bit {bit}: {:?}", answer.as_ref().map(|a| matches!(a, Answer::Refuted(_))));
+            }
+            matches!(answer, Ok(Answer::Proven))
+        });
+        // Then the rest, with the two as any numbers that are so.
+        let (room, callee_room) = (var("room"), var("callee_room"));
+        let given = memory::stack_is_free(arch, &entry, &region(&first, &len), &room)
+            .and(&room.ult(&callee_room.add(&level)).not())
+            .and(&E::konst(65, 64).bin(Bin::Mul, &level).ult(&room).not())
+            .and(&E::konst(65, 64).bin(Bin::Mul, &level).ult(&callee_room).not())
+            .and(&most.ult(&len).not())
+            .and(&wraps.not())
+            .and(&entry.ult(&sp).not())
+            .and(&frame.ult(&entry.sub(&sp)).not())
+            .and(&sp.and(&E::konst(15, 64)).is_zero())
+            // A part `offset` elements in, as `is_part` says, which is faster for Z3.
+            .and(&len.ult(&offset).not())
+            .and(&len.sub(&offset).ult(&count).not())
+            .and(&count.ult(&len))
+            .and(&count.add(&count).ult(&len));
+        let at_offset = first.add(&offset.shift(Bin::Shl, SHIFT));
+        let callee = memory::stack_is_free(arch, &memory::callee_sp(arch, &sp), &region(&at_offset, &count), &callee_room);
+        let began = std::time::Instant::now();
+        let answer = solver::prove(&given.implies(&callee), 5 * SECONDS);
+        if std::env::var_os("RUSTLE_TRACE").is_some() {
+            eprintln!("room: the rest, {:.1} s, proven: {}", began.elapsed().as_secs_f64(), matches!(answer, Ok(Answer::Proven)));
+        }
+        // Every start that `is_part` allows is such a one, for some offset.
+        let offset = start.sub(&first).shift(Bin::Lshr, SHIFT);
+        let same = len.ult(&offset).not().and(&len.sub(&offset).ult(&count).not()).and(&first.add(&offset.shift(Bin::Shl, SHIFT)).eq(&start));
+        let covered = solver::prove(&is_part(&first, &len, &start, &count).implies(&same), SECONDS);
+        ROOM_IS_ENOUGH && steps_down && matches!(answer, Ok(Answer::Proven)) && matches!(covered, Ok(Answer::Proven))
     })
 }
 
@@ -374,12 +445,34 @@ struct Change {
     /// Whether each write is of whole elements. Unless this is proved, the rest means nothing.
     /// That they are inside of the slice is an obligation of the path itself.
     whole: Vec<E>,
+    /// The parts that calls of the function to itself replaced, each with what the elements
+    /// were just before.
+    parts: Vec<(Replaced, Elements)>,
+}
+
+/// Where position `p` of the slice is in `part`, counted from its start, and whether it is in it.
+fn in_part(call: &Call, part: &Replaced, p: &E) -> (E, E) {
+    let distance = call[0].add(&p.shift(Bin::Shl, SHIFT)).sub(&part.start);
+    (distance.shift(Bin::Lshr, SHIFT), distance.ult(&part.count.shift(Bin::Shl, SHIFT)))
 }
 
 fn change(call: &Call, before: &Elements, lent: &Lent) -> Result<Change, String> {
     let mut after = before.clone();
-    let (mut extra, mut whole) = (E::konst(0, 64), vec![]);
-    for (at, value) in lent.writes() {
+    let (mut extra, mut whole, mut parts) = (E::konst(0, 64), vec![], vec![]);
+    for step in lent.steps() {
+        let (at, value) = match step {
+            Step::Write(at, value) => (at, value),
+            Step::Replace(part) => {
+                // As many of each value as before: that is for the call to show.
+                parts.push((part.clone(), after.clone()));
+                let (call, part, earlier) = (call.clone(), part.clone(), after.clone());
+                after = Rc::new(move |p| {
+                    let (index, inside) = in_part(&call, &part, p);
+                    inside.ite(&part.element(&index), &earlier(p))
+                });
+                continue;
+            }
+        };
         if value.width() % WIDTH != 0 {
             return Err("it writes a part of an element".into());
         }
@@ -394,7 +487,7 @@ fn change(call: &Call, before: &Elements, lent: &Lent) -> Result<Change, String>
             after = Rc::new(move |p| p.low(POSITION).eq(&to.low(POSITION)).ite(&new, &earlier(p)));
         }
     }
-    Ok(Change { after, extra, whole })
+    Ok(Change { after, extra, whole, parts })
 }
 
 /// Where a path starts: the function's start, or a head in any state that its invariant allows.
@@ -464,6 +557,9 @@ pub enum About {
     Fact(usize, usize),
     /// That the measures get smaller.
     Measures,
+    /// What a call of the function to itself needs: what Rust guarantees for its slice, that
+    /// that is in the caller's, that it is less than half as long, or room on the stack.
+    Call(usize),
     Other,
 }
 
@@ -478,6 +574,57 @@ fn sorted_at_start(call: &Call, p: &E, q: &E) -> E {
     p.ult(q).and(&q.ult(&call.len(0))).implies(&in_order)
 }
 
+/// What the calls of a path to the function itself need, and what they then do, which is what
+/// the spec says. This is induction on the length of the slice: each call is for less than
+/// half of it, and in it. So the calls end, and are at most 61 deep, as there are fewer than
+/// 2^61 elements. Adds the positions that the new elements came from to `positions`.
+fn calls_itself(
+    p: &Problem,
+    property: &Property,
+    change: &Change,
+    recursions: &[Recursion],
+    positions: &mut Vec<E>,
+) -> Result<(Vec<E>, Vec<E>), String> {
+    let (call, mut needs, mut does) = (&p.call, vec![], vec![]);
+    if recursions.is_empty() {
+        return Ok((needs, does));
+    }
+    if !property.permutes || property.needs_sorted || call.params().count() != 1 {
+        return Err("it calls itself, which Rustle understands only for a spec that reorders its only slice".into());
+    }
+    // The new elements matter where the goals are about, at `p` and `q`, which come first.
+    // Fewer is as sound, and much faster; elements read after the call would need more.
+    let (len, at) = (call.len(0), positions[..2].to_vec());
+    for r in recursions {
+        let Some((part, before)) = change.parts.iter().find(|(part, _)| part.name == r.part.name) else {
+            return Err("a call to itself left no part, which is a bug in Rustle".into());
+        };
+        let (start, count) = (&part.start, &part.count);
+        let callee = call.with_first(start, count);
+        let first = start.sub(&call[0]).shift(Bin::Lshr, SHIFT);
+        needs.push(callee.guarantees());
+        needs.push(is_part(&call[0], &len, start, count));
+        needs.push(count.add(count).ult(&len));
+        needs.push(if room_carries_over(p.arch) { p.entry.call_sp_is_right(r) } else { E::bool(false) });
+        let new: &dyn Fn(&E) -> E = &|i: &E| part.element(i);
+        let end = specs::End { result: r.result.low(p.spec.ret.max(1)), at: new };
+        for a in &at {
+            let (index, inside) = in_part(call, part, a);
+            // Each new element is one that was in the part.
+            let from = E::app(&format!("{}_from", part.name), &index, 64);
+            let source = first.add(&from);
+            does.push(inside.implies(&from.ult(count).and(&part.element(&index).eq(&before(&source)))));
+            if !positions.iter().any(|other| other.same(&source)) {
+                positions.push(source);
+            }
+            for b in &at {
+                does.push((property.holds)(&callee, &end, &index, &in_part(call, part, b).0));
+            }
+        }
+    }
+    Ok((needs, does))
+}
+
 fn task(p: &Problem, from: &Start, path: &Path, heads: &[Head], measured: bool) -> Result<Task, String> {
     let property = property(p)?;
     let call = &p.call;
@@ -485,15 +632,17 @@ fn task(p: &Problem, from: &Start, path: &Path, heads: &[Head], measured: bool) 
     let change = change(call, &from.view.at, &path.state.lent)?;
     let extra = from.view.extra.add(&change.extra);
 
-    let mut goals: Vec<Goal> = vec![];
-    let mut other = |holds: E| goals.push(Goal { about: About::Other, holds });
-    change.whole.iter().for_each(|w| other(w.clone()));
     let mut positions = vec![any_p.clone(), any_q.clone()];
     match call.len(0).as_const() {
         // With a known length, these are all that there are.
         Some(len) => positions.extend((0..len).map(|i| E::konst(i, 64))),
         None => positions.extend(touched(call, &path.state.lent)),
     }
+    let mut goals: Vec<Goal> = vec![];
+    let (needs, mut others) = calls_itself(p, property, &change, &path.state.recursions, &mut positions)?;
+    goals.extend(needs.into_iter().enumerate().map(|(i, holds)| Goal { about: About::Call(i % 4), holds }));
+    let mut other = |holds: E| goals.push(Goal { about: About::Other, holds });
+    change.whole.iter().for_each(|w| other(w.clone()));
     match &path.end {
         End::Cut(pc) => {
             let to = heads.iter().position(|h| h.pc == *pc).ok_or("a path ends at an unknown place")?;
@@ -539,7 +688,7 @@ fn task(p: &Problem, from: &Start, path: &Path, heads: &[Head], measured: bool) 
         End::Fault(_) | End::Unsupported(_) => other(E::bool(false)),
     }
 
-    let (mut always, mut others) = (path.cond.and(&p.guarantees(std::slice::from_ref(path))), vec![]);
+    let mut always = path.cond.and(&p.guarantees(std::slice::from_ref(path)));
     for fact in from.head.iter().flat_map(|h| &h.facts) {
         let one = &positions[..1];
         let (every_p, every_q) = fact.is_about();
@@ -563,7 +712,28 @@ fn task(p: &Problem, from: &Start, path: &Path, heads: &[Head], measured: bool) 
     Ok(Task { given: Given { always, others }, goals })
 }
 
-/// The paths from the function's start, or from a head, to where they are cut.
+/// Decides each goal of a task. What a call to itself needs is about positions alone, so it is
+/// decided without the facts about every position, which only slow Z3 down.
+fn decide(task: &Task, seconds: u32, stop: bool) -> Vec<Result<Answer, String>> {
+    let is_call = |g: &Goal| matches!(g.about, About::Call(_));
+    let holds = |call: bool| task.goals.iter().filter(|g| is_call(g) == call).map(|g| g.holds.clone()).collect::<Vec<E>>();
+    let plain = Given { always: task.given.always.clone(), others: vec![] };
+    let began = std::time::Instant::now();
+    let calls = prove_goals(&plain, &holds(true), seconds, stop);
+    if std::env::var_os("RUSTLE_TRACE").is_some() && !calls.is_empty() {
+        let says: Vec<String> = calls.iter().map(|a| match a {
+            Ok(Answer::Proven) => "proven".into(),
+            Ok(Answer::Refuted(_)) => "refuted".into(),
+            Err(why) => why.clone(),
+        }).collect();
+        eprintln!("calls to itself, {:.1} s: {says:?}", began.elapsed().as_secs_f64());
+    }
+    let mut calls = calls.into_iter();
+    let mut rest = prove_goals(&task.given, &holds(false), seconds, stop).into_iter();
+    let none = || Err("left undecided".to_string());
+    task.goals.iter().map(|g| if is_call(g) { calls.next() } else { rest.next() }.unwrap_or_else(none)).collect()
+}
+
 /// The state that the paths from `head` start in.
 pub fn start_state(p: &Problem, head: &Head) -> crate::arch::State {
     start(p, Some(head)).state
@@ -581,9 +751,17 @@ pub fn wrong(p: &Problem, from: Option<&Head>, paths: &[Path], heads: &[Head], s
     let mut all = vec![];
     for path in paths.iter().filter(|path| matches!(path.end, End::Cut(_))) {
         let Task { given, goals } = task(p, &from, path, heads, false)?;
-        let goals: Vec<Goal> = goals.into_iter().filter(|g| !all.contains(&g.about)).collect();
-        let holds: Vec<E> = goals.iter().map(|g| g.holds.clone()).collect();
-        for (goal, answer) in goals.iter().zip(prove_goals(&given, &holds, seconds, false)) {
+        // What a call to itself needs doesn't depend on the guess, which can't make it true.
+        let goals: Vec<Goal> = goals.into_iter().filter(|g| !all.contains(&g.about) && !matches!(g.about, About::Call(_))).collect();
+        let task = Task { given, goals };
+        let began = std::time::Instant::now();
+        let answers = decide(&task, seconds, false);
+        if std::env::var_os("RUSTLE_TRACE").is_some() && began.elapsed().as_secs() >= 5 {
+            let to = if let End::Cut(pc) = path.end { p.describe(pc) } else { "?".into() };
+            let calls = path.state.recursions.len();
+            eprintln!("  path to {to}, {calls} calls to itself: {} goals, {} given, {:.1} s", task.goals.len(), task.given.others.len(), began.elapsed().as_secs_f64());
+        }
+        for (goal, answer) in task.goals.iter().zip(answers) {
             match answer {
                 Ok(Answer::Proven) => {}
                 Ok(Answer::Refuted(_)) if goal.about == About::Other => return Err("a write is not of whole elements".into()),
@@ -620,9 +798,8 @@ fn check(p: &Problem, heads: &[Head], cuts: &BTreeSet<u64>) -> Result<(), String
         let from = start(p, head);
         let place = head.map_or("its start".into(), |h| format!("the loop at {}", p.describe(h.pc)));
         for path in paths_from(p, head, cuts).map_err(|_| format!("found a new loop from {place} on"))? {
-            let Task { given, goals } = task(p, &from, &path, heads, true)?;
-            let holds: Vec<E> = goals.iter().map(|g| g.holds.clone()).collect();
-            for (goal, answer) in goals.iter().zip(prove_goals(&given, &holds, SECONDS, true)) {
+            let task = task(p, &from, &path, heads, true)?;
+            for (goal, answer) in task.goals.iter().zip(decide(&task, SECONDS, true)) {
                 if std::env::var_os("RUSTLE_TRACE").is_some() && !matches!(answer, Ok(Answer::Proven)) {
                     let to = match &path.end {
                         End::Cut(pc) => p.describe(*pc),
@@ -684,6 +861,13 @@ mod tests {
     fn a_parent_is_half_way_back() {
         for (child, up) in [(1, 0), (2, 0), (3, 1), (4, 1), (5, 2), (6, 2), (100, 49)] {
             assert_eq!(parent(&E::konst(child, 64)).as_const(), Some(up), "the parent of {child}");
+        }
+    }
+
+    #[test]
+    fn a_call_to_itself_has_room_on_the_stack() {
+        for arch in [crate::arch::Arch::Aarch64, crate::arch::Arch::X86_64] {
+            assert!(room_carries_over(arch), "Z3 does not prove that the room carries over on {arch:?}");
         }
     }
 

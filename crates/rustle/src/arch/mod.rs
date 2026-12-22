@@ -39,6 +39,8 @@ pub struct State {
     ip_relative: Option<E>,
     /// Whether this is in a function that the one under test called.
     pub nested: bool,
+    /// The calls of the function under test to itself that stand for what its spec says.
+    pub recursions: Vec<memory::Recursion>,
     /// What the names of addresses start with, which don't change while the program runs.
     names: String,
     /// The variable that is the stack pointer at entry.
@@ -66,6 +68,7 @@ impl State {
             program: None,
             ip_relative: None,
             nested: false,
+            recursions: vec![],
             names: prefix.to_string(),
             stack_base: format!("{prefix}_r{}", arch.stack_reg()),
             arch,
@@ -107,6 +110,12 @@ impl State {
     fn global(&mut self) -> E {
         self.undefined += 1;
         E::var(format!("{}_global_unknown_{}", self.prefix, self.undefined), 64)
+    }
+
+    /// A name that no other value of this state has, for something new that could be anything.
+    pub fn fresh_name(&mut self, what: &str) -> String {
+        self.undefined += 1;
+        format!("{}_{what}_{}", self.prefix, self.undefined)
     }
 
     /// Bits that could be anything. A proof has to hold for every value. Paths may use the

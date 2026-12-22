@@ -843,6 +843,9 @@ pub fn invariants(p: &Problem, at: u64) -> Result<(Vec<Head>, BTreeSet<u64>), St
                             options.1.remove(0);
                             changed.insert((h, true));
                         }
+                        // Fewer facts can't help with this, and with all the guesses, Z3 may
+                        // not decide it in time. The proof itself will.
+                        About::Call(_) => {}
                         About::Other | About::Measures => return Err("a write is not of whole elements".into()),
                     }
                 }
