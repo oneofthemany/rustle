@@ -163,6 +163,8 @@ enum Says {
     Compared(Order, Value),
     /// The first is at most the second, for two positions. There is only one thing to cover.
     AtMost(Term, Term),
+    /// Elements are at most their parents, or the parents of a hole.
+    Heap,
 }
 
 impl Says {
@@ -605,6 +607,35 @@ fn candidates(p: &Problem, positions: &[usize], stored: Vec<Term>, values: &[Val
         }
     }
 
+    // Heaps: each element at most its parent, or for the children of a hole, its parent's. Each
+    // position has two bits: for its own parent, and for the hole's.
+    let mut heaps: Vec<Vec<u64>> = vec![];
+    for (to, ys) in ends.iter().filter(|(t, _)| t.vars.is_empty() || t.len == 0) {
+        for (from, xs) in &ends {
+            for hole in &skips {
+                let mut covers = Bits::default();
+                let holds = arrivals.iter().enumerate().all(|(n, a)| {
+                    let (x, y, h) = (xs[n], ys[n], hole.1[n]);
+                    let e = |i: i64| a.elements[i as usize];
+                    (1..a.len).all(|p| {
+                        let up = (p - 1) / 2;
+                        let is_in = p < y && x <= up;
+                        let own = is_in && (hole.0.is_none() || up != h);
+                        let of_hole = is_in && hole.0.is_some() && up == h && h >= 1 && x <= (h - 1) / 2;
+                        covers.push(own);
+                        covers.push(of_hole);
+                        (!own || e(p) <= e(up)) && (!of_hole || e(p) <= e((h - 1) / 2))
+                    })
+                });
+                if holds && covers.any() && !heaps.contains(&covers.words) {
+                    heaps.push(covers.words.clone());
+                    let fact = Fact::Heap { from: from.clone(), to: to.clone(), hole: hole.0.cloned() };
+                    push(fact, Some((Says::Heap, covers.words)));
+                }
+            }
+        }
+    }
+
     // How often each value occurs, compared with the start.
     let occurs = |all: &[u32], x: u32| all.iter().filter(|e| **e == x).count() as i64;
     let mut counts = |hole: Option<(&Term, &Value)>| {
@@ -678,7 +709,20 @@ pub fn invariants(p: &Problem, at: u64) -> Result<(Vec<Head>, BTreeSet<u64>), St
             let mut changed = BTreeSet::new();
             loop {
                 let heads: Vec<Head> = drafts.iter().map(|d| copy(&d.head)).collect();
+                let began = std::time::Instant::now();
                 let bad = wrong(p, from.map(|h| &heads[h]), &paths, &heads, SECONDS)?;
+                if std::env::var_os("RUSTLE_TRACE").is_some() {
+                    let place = from.map_or("start".into(), |h| p.describe(heads[h].pc));
+                    eprintln!("round {rounds}, from {place}, {} paths, {:.1} s: wrong {bad:?}", paths.len(), began.elapsed().as_secs_f64());
+                    for (h, head) in heads.iter().enumerate() {
+                        eprintln!("  head {h} at {}: {} facts", p.describe(head.pc), head.facts.len());
+                        if bad.iter().any(|b| matches!(b, About::Fact(i, _) | About::Shape(i, _) if *i == h)) {
+                            for (i, fact) in head.facts.iter().enumerate() {
+                                eprintln!("    {i}: {fact:?}");
+                            }
+                        }
+                    }
+                }
                 if bad.is_empty() {
                     break;
                 }
@@ -731,6 +775,23 @@ pub fn invariants(p: &Problem, at: u64) -> Result<(Vec<Head>, BTreeSet<u64>), St
         let mut heads: Vec<Head> = drafts.iter().map(|d| copy(&d.head)).collect();
         let measures = measures(&drafts, &samples).ok_or("found nothing that shows that its loops end")?;
         heads.iter_mut().zip(measures).for_each(|(h, m)| h.measures = m);
+        if std::env::var_os("RUSTLE_TRACE").is_some() {
+            for (h, head) in heads.iter().enumerate() {
+                eprintln!("guessed head {h} at {}, measures {:?}", p.describe(head.pc), head.measures);
+                for (i, v) in head.vars.iter().enumerate() {
+                    eprintln!("  t{i}: {v:?}");
+                }
+                for (i, e) in head.fixed.iter().enumerate() {
+                    eprintln!("  t{}: fixed {e:?}", head.vars.len() + i);
+                }
+                for (loc, shape) in &head.shapes {
+                    eprintln!("  {loc:?} = {shape:?}");
+                }
+                for (i, fact) in head.facts.iter().enumerate() {
+                    eprintln!("  {i}: {fact:?}");
+                }
+            }
+        }
         return Ok((heads, cuts));
     }
 }

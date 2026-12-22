@@ -278,6 +278,38 @@ pub extern "C" fn selection_sort(v: &mut [u32]) {
     }
 }
 
+/// Moves the element at `node` down, past its larger child, until the elements before `end`
+/// that are below `node` form a heap again.
+fn sift_down(v: &mut [u32], mut node: usize, end: usize) {
+    loop {
+        let mut child = 2 * node + 1;
+        if child >= end {
+            break;
+        }
+        if child + 1 < end && v[child] < v[child + 1] {
+            child += 1;
+        }
+        if v[node] >= v[child] {
+            break;
+        }
+        v.swap(node, child);
+        node = child;
+    }
+}
+
+/// Sorts by making a heap, then moving its largest element to the end, again and again.
+#[unsafe(no_mangle)]
+pub extern "C" fn heapsort(v: &mut [u32]) {
+    let len = v.len();
+    for i in (0..len / 2).rev() {
+        sift_down(v, i, len);
+    }
+    for end in (1..len).rev() {
+        v.swap(0, end);
+        sift_down(v, 0, end);
+    }
+}
+
 /// Sorts by moving the greatest of what is left to the end.
 #[unsafe(no_mangle)]
 pub extern "C" fn bubble_sort(v: &mut [u32]) {

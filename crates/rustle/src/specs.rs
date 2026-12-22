@@ -233,6 +233,7 @@ pub const SPECS: &[Spec] = &[
     sorts("insertion_sort_shift"),
     sorts("selection_sort"),
     sorts("bubble_sort"),
+    sorts("heapsort"),
 ];
 
 /// The arguments of a call, and the memory that they point to when it starts.

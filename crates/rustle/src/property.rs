@@ -27,7 +27,7 @@ use crate::exec::{End, Halt, Loops, Path};
 use crate::expr::{Bin, E, Env};
 use crate::guess;
 use crate::loops::{Loc, read, set};
-use crate::solver::{Answer, Given, prove_goals};
+use crate::solver::{self, Answer, Given, prove_goals};
 use crate::specs::{self, Call, Property};
 use crate::verify::{Problem, SECONDS};
 use std::collections::BTreeSet;
@@ -104,6 +104,46 @@ pub enum Fact {
     /// Each value occurs as often as at the start. If a position and a value are given, they do
     /// once that position holds that value.
     Counts(Option<(Term, Value)>),
+    /// A heap before `to`: each element is at most its parent, at (p - 1) / 2, if that is at
+    /// `from` or later. The children of `hole` need not be, but if it has such a parent, they
+    /// are at most that one.
+    Heap { from: Term, to: Term, hole: Option<Term> },
+}
+
+/// Where the parent of `p` is in a heap, for `p` from 1 on.
+fn parent(p: &E) -> E {
+    p.sub(&E::konst(1, 64)).shift(Bin::Ashr, 1)
+}
+
+/// That the first element of a heap is the largest, at `p`, if the heap starts at 0. Since it
+/// ends in the slice, it is shorter than `top_is_proven` needs.
+fn top_of(fact: &Fact, view: &View, p: &E) -> Option<E> {
+    let Fact::Heap { from, to, hole: None } = fact else { return None };
+    let to = to.value(view);
+    let is_in = from.value(view).is_zero().and(&at_most(&E::konst(0, 64), p)).and(&p.slt(&to));
+    let is_in = is_in.and(&at_most(&to, &view.call.len(0)));
+    let first = (view.at)(&E::konst(0, 64));
+    Some(is_in.implies(&first.ult(&(view.at)(p)).not()))
+}
+
+/// Whether Z3 proves the step of the induction behind `top_of`, which is on `p`: if each
+/// element is at most its parent, and the parent is at most the first, so is the element.
+/// The parent comes before it, so this covers every position.
+fn top_is_proven() -> bool {
+    static PROVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROVEN.get_or_init(|| {
+        let at = |p: &E| E::app("top_at", &p.low(POSITION), WIDTH);
+        let (p, len) = (E::var("top_p", 64), E::var("top_len", 64));
+        let (zero, up) = (E::konst(0, 64), parent(&p));
+        let at_most_of = |a: &E, b: &E| at(b).ult(&at(a)).not();
+        let given = at_most(&E::konst(1, 64), &p)
+            .and(&p.slt(&len))
+            .and(&len.slt(&E::konst(1 << POSITION, 64)))
+            .and(&at_most_of(&p, &up))
+            .and(&at_most_of(&up, &zero));
+        let step = at_most(&zero, &up).and(&up.slt(&p)).and(&at_most_of(&p, &zero));
+        matches!(solver::prove(&given.implies(&step), SECONDS), Ok(Answer::Proven))
+    })
 }
 
 /// A variable, and where to read it off on arrival.
@@ -235,11 +275,23 @@ impl Fact {
                 let after = view.extra.sub(&count(old.eq(&x))).add(&count(new.value(view).eq(&x)));
                 after.is_zero()
             }
+            Fact::Heap { from, to, hole } => {
+                let (up, from) = (parent(p), value(from));
+                let is_in = at_most(&E::konst(1, 64), p).and(&p.slt(&value(to))).and(&at_most(&from, &up));
+                let under = |above: &E| (view.at)(above).ult(&(view.at)(p)).not();
+                let Some(hole) = hole else { return is_in.implies(&under(&up)) };
+                let hole = value(hole);
+                let above_hole = parent(&hole);
+                let has_parent = at_most(&E::konst(1, 64), &hole).and(&at_most(&from, &above_hole));
+                let elsewhere = up.eq(&hole).not().implies(&under(&up));
+                let at_hole = up.eq(&hole).and(&has_parent).implies(&under(&above_hole));
+                is_in.implies(&elsewhere.and(&at_hole))
+            }
         }
     }
     /// Whether it is about every `p`, and every `q`.
     fn is_about(&self) -> (bool, bool) {
-        (matches!(self, Fact::Range { .. } | Fact::Sorted { .. }), matches!(self, Fact::Sorted { .. }))
+        (matches!(self, Fact::Range { .. } | Fact::Sorted { .. } | Fact::Heap { .. }), matches!(self, Fact::Sorted { .. }))
     }
 }
 
@@ -491,6 +543,9 @@ fn task(p: &Problem, from: &Start, path: &Path, heads: &[Head], measured: bool) 
                 if every_p { others.push(holds) } else { always = always.and(&holds) }
             }
         }
+        if matches!(fact, Fact::Heap { hole: None, .. }) && top_is_proven() {
+            others.extend(positions.iter().filter_map(|p| top_of(fact, &from.view, p)));
+        }
     }
     if property.needs_sorted {
         for p in &positions {
@@ -555,8 +610,17 @@ fn check(p: &Problem, heads: &[Head], cuts: &BTreeSet<u64>) -> Result<(), String
         let place = head.map_or("its start".into(), |h| format!("the loop at {}", p.describe(h.pc)));
         for path in paths_from(p, head, cuts).map_err(|_| format!("found a new loop from {place} on"))? {
             let Task { given, goals } = task(p, &from, &path, heads, true)?;
-            let holds: Vec<E> = goals.into_iter().map(|g| g.holds).collect();
-            for answer in prove_goals(&given, &holds, SECONDS, true) {
+            let holds: Vec<E> = goals.iter().map(|g| g.holds.clone()).collect();
+            for (goal, answer) in goals.iter().zip(prove_goals(&given, &holds, SECONDS, true)) {
+                if std::env::var_os("RUSTLE_TRACE").is_some() && !matches!(answer, Ok(Answer::Proven)) {
+                    let to = match &path.end {
+                        End::Cut(pc) => p.describe(*pc),
+                        End::Return { .. } => "the return".into(),
+                        _ => "a fault".into(),
+                    };
+                    let what = if answer.is_ok() { "refuted" } else { "undecided" };
+                    eprintln!("proof: from {place} to {to}, {what}: {:?}", goal.about);
+                }
                 if let Answer::Refuted(_) = answer? {
                     return Err(match path.end {
                         End::Unsupported(why) => why,

@@ -88,10 +88,10 @@
     "reopened": []
   },
   "progress": {
-    "state": "built_awaiting_check",
+    "state": "done",
     "basis": "Topic d3da0c03. Built and tested with rustc 1.99.1. Uncommitted: README.md, crates/rustle/src/corrupt.rs, crates/rustle/src/solver.rs. Nothing is left to build. Known limits: x86-64 is compared with QEMU only, not a real processor; the seven new functions are sampled at every 97th bit (d-a4e10d18); clippy cannot build the x86-oracle crate here, since the container has no libclang.",
     "topic_id": "d3da0c03-8b54-4577-aad1-a9393a9b13b6",
-    "at": "2026-12-21T19:22:53.697Z",
+    "at": "2026-12-21T19:42:18.228Z",
     "criteria": [
       {
         "id": "a1",
@@ -118,7 +118,49 @@
         "met": true,
         "how": "README.md has a section on searches, sorting and nested loops, names property.rs and how solver.rs asks its questions among what is trusted, and has updated limits, sweep options and measured sweep times."
       }
-    ]
+    ],
+    "acceptance": {
+      "files": [
+        {
+          "path": "crates/rustle/src/corrupt.rs",
+          "sha256": "91b5507a36d51aba51b2badb4ae09bf2c5e0a1698f4fd6821ecc8094cb09829f"
+        },
+        {
+          "path": "crates/rustle/src/guess.rs",
+          "sha256": "154812363abfd6137dfcef4387b32e4878f159db453bfee6de268221599a5114"
+        },
+        {
+          "path": "crates/rustle/src/solver.rs",
+          "sha256": "92a1680720c8313632f74fe5d190fe054c09631557f93c4d025148e6cb7e105a"
+        },
+        {
+          "path": "crates/rustle/tests/cpu_aarch64.rs",
+          "sha256": "1f1f0bc6f27a16bf1cbeca335386cf03328bc542ce4adce0cd26a57771f66010"
+        },
+        {
+          "path": "crates/rustle/tests/rejects.rs",
+          "sha256": "556adcb87c71fca2466f229f8134e8f4e73400a5b955b71712806650af2fcd9c"
+        },
+        {
+          "path": "crates/x86-oracle/tests/unicorn.rs",
+          "sha256": "9837acfc0afc64cf289176b512eef0fd6dea9cc8d2336349c2fd0b969ad9f5b3"
+        },
+        {
+          "path": "README.md",
+          "sha256": "5b6d44a308172169535dd982880e56679f808daa6d5de7e6ddfda1cb544f370e"
+        }
+      ],
+      "follow_up": null,
+      "user": {
+        "revision": 1,
+        "digest": "be125a4d2662d1fe19dc2ea8fdc4acd5ec69299e9b03a4dde7eb4b05690412eb",
+        "accepted_questions": [],
+        "at": "2026-12-21T19:42:13.516Z",
+        "method": "passkey",
+        "key_id": "d9aaf212e21e2ebc",
+        "signature": "sEgaknVI9t5GjncJ9OMEEvle2WWOli3HvYR2Ccx09SqOLTCLF6w+SHsyAJAN8DXfin8HuKITlJt5stq+yXzjBw=="
+      }
+    }
   },
   "created_at": "2026-12-21T16:03:26.877Z",
   "updated_at": "2026-12-21T16:05:44.933Z"

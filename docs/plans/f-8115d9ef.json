@@ -1,0 +1,129 @@
+{
+  "form_id": "f-8115d9ef",
+  "revision": 4,
+  "window": "w-35e42b73",
+  "topic_id": "e8a10faf-58c2-4b40-8a0f-2629888c4bd9",
+  "status": "confirmed",
+  "priority": null,
+  "effort": "large",
+  "estimate": {
+    "model_calls": {
+      "low": 150,
+      "high": 400
+    },
+    "output_tokens": {
+      "low": 150000,
+      "high": 450000
+    },
+    "context_tokens": {
+      "low": 25000000,
+      "high": 90000000
+    },
+    "working_minutes": {
+      "low": 300,
+      "high": 720
+    },
+    "confidence": "low",
+    "basis": "The nested-loop work before this was of a similar size, and its sweeps alone took almost three hours. Recursion is new to the trusted code."
+  },
+  "source": null,
+  "parent": null,
+  "design": "## Heapsort\n\nIn place, on a slice of u32 like the other sorts: build a heap from the middle down, then swap the largest element to the end and repair the heap, again and again. The repair moves an element down past its larger child.\n\nThe loop invariants need a new kind of fact in property.rs: each element in a range is at most its parent, at (p - 1) / 2, except around the element that is moving. guess.rs has to find it from sample runs.\n\nThat the first element of a heap is the largest does not follow from one step of that fact. property.rs gets a lemma for it, which Z3 proves by induction on the position, so it is not just assumed.\n\n## Quicksort\n\nexec.rs follows every call into the callee and stops at 24 nested calls, so recursion is rejected today. A call to the function under test, with a part of the slice that is shorter, would instead be replaced by what the proof is about: that part is sorted, each value is in it as often as before, nothing else changed, and the calling convention holds. This is induction on the length, so each such call has to be proven to be on a shorter part, inside of the slice.\n\nAfter such a call, the elements of the part are still at most, or at least, the pivot. This follows from the part having the same elements, and needs a trusted lemma.\n\nWith option (a) of the first question, each nested call gets at most half of the elements. So the depth is at most 64, and the stack that is needed can be stated. With (b), the depth can be as large as the length, and the proof would assume that the stack is large enough. (c) needs memory on the stack that is indexed by a variable, which Rustle does not model.\n\n## What becomes trusted\n\nThe heap fact and its lemma, and the replacement of recursive calls. Bugs are planted in each to check that tests catch them.\n\n## Order\n\nHeapsort first, since it changes less of the trusted code. New limits, such as on time or steps, are recorded as decisions for the user when they come up.\n\n## Risks\n\nAt O3, rustc may turn the recursion into something with a different shape, or inline part of it. Whether the guesses then still work is not known yet.",
+  "decisions": [
+    {
+      "question": "Which form of quicksort should prove?",
+      "choice": "Chose: (a) Recursive on the smaller part and a loop for the larger one, with a proven limit on how deep it goes",
+      "status": "decided",
+      "date": "2026-12-22"
+    },
+    {
+      "question": "Which element should quicksort use as its pivot?",
+      "choice": "Chose: (a) The middle one",
+      "status": "decided",
+      "date": "2026-12-22"
+    },
+    {
+      "question": "How thorough should the corruption sweeps be for the two new sorts?",
+      "choice": "Chose: (c) Measure one part first, then ask me",
+      "status": "decided",
+      "date": "2026-12-22"
+    }
+  ],
+  "links": [
+    "f-ee1f524a"
+  ],
+  "evidence": [],
+  "intent": {
+    "goal": "Add quicksort and heapsort so harder sorts prove, at O0 and O3, on aarch64 and x86-64.",
+    "acceptance": [
+      {
+        "id": "a1",
+        "criterion": "rustle verify proves every function in the suite, including heapsort and quicksort, at O0 and O3 on both architectures",
+        "check": "command",
+        "how": "target/release/rustle verify ends with N of N proven"
+      },
+      {
+        "id": "a2",
+        "criterion": "Wrong heapsorts and quicksorts are not proven, including wrong child or parent positions, wrong partitions, lost elements and recursion that never ends",
+        "check": "test",
+        "how": "cargo test --release -p rustle --test rejects"
+      },
+      {
+        "id": "a3",
+        "criterion": "Every newly modelled instruction matches the real aarch64 processor or QEMU on random inputs",
+        "check": "test",
+        "how": "cpu_aarch64 and x86-oracle unicorn tests, without the sweeps"
+      },
+      {
+        "id": "a4",
+        "criterion": "No corrupted binary that is accepted misbehaves when run",
+        "check": "test",
+        "how": "The corruption sweeps, at the size agreed in the open question"
+      },
+      {
+        "id": "a5",
+        "criterion": "Bugs planted in the new trusted proof code, for heap order and recursion, each make a test fail",
+        "check": "test",
+        "how": "Planted one at a time in copies under target/work"
+      },
+      {
+        "id": "a6",
+        "criterion": "README describes both, what is now trusted, and the limits",
+        "check": "observation"
+      }
+    ],
+    "examples": [],
+    "non_goals": [
+      "Merge sorts and the standard library's sorts",
+      "A comparison with a real x86-64 processor"
+    ],
+    "open_questions": []
+  },
+  "context": "The user's request: \"add quicksort and heapsort next so harder sorts prove\". It follows f-ee1f524a, which proved binary searches and simple sorts with nested loops.",
+  "origin": null,
+  "validation": null,
+  "sign_off": {
+    "agent": {
+      "revision": 4,
+      "digest": "52b91bcb8f8a48522444be6859cc093c78ee085249a1243ab0ab71c88b52f8e4",
+      "accepted_questions": [],
+      "at": "2026-12-22T09:12:05.768Z",
+      "agent": "claude",
+      "tab": "1",
+      "window": "w-35e42b73"
+    },
+    "user": {
+      "revision": 4,
+      "digest": "52b91bcb8f8a48522444be6859cc093c78ee085249a1243ab0ab71c88b52f8e4",
+      "accepted_questions": [],
+      "at": "2026-12-22T09:12:36.510Z",
+      "method": "passkey",
+      "key_id": "d9aaf212e21e2ebc",
+      "signature": "urZFcpV3w/vL/wY31ndKuJtsabzQ5OLAtH2jL45bZcWNtt/mQlmLvegfHE3s1w/5UIZw1GBLEJMvXNNkl/7uAA=="
+    },
+    "reopened": []
+  },
+  "progress": null,
+  "created_at": "2026-12-21T19:44:54.231Z",
+  "updated_at": "2026-12-22T09:12:40.179Z"
+}
