@@ -52,6 +52,15 @@ pub fn execute(st: &mut State, i: &Instruction) -> Option<Result<(), Stop>> {
         {
             return Some(mov(st, i, 128));
         }
+        // In memory, an address that is not a multiple of 16 raises #GP.
+        C::Movdqa_xmm_xmmm128 | C::Movdqa_xmmm128_xmm | C::Movaps_xmm_xmmm128 | C::Movaps_xmmm128_xmm => {
+            let at = match address(st, i) {
+                Ok(at) => at,
+                Err(stop) => return Some(Err(stop)),
+            };
+            st.needs.push((at.low(4).is_zero(), "an address not aligned to 16 bytes raises #GP".into()));
+            return Some(mov(st, i, 128));
+        }
         C::Movd_xmm_rm32 | C::Movd_rm32_xmm => return Some(mov(st, i, 32)),
         C::Movq_xmm_rm64 | C::Movq_rm64_xmm | C::Movq_xmm_xmmm64 | C::Movq_xmmm64_xmm => return Some(mov(st, i, 64)),
         C::Pshufd_xmm_xmmm128_imm8 if i.op1_kind() == OpKind::Register => {

@@ -614,6 +614,10 @@ fn calls_itself(
             let from = E::app(&format!("{}_from", part.name), &index, 64);
             let source = first.add(&from);
             does.push(inside.implies(&from.ult(count).and(&part.element(&index).eq(&before(&source)))));
+            // Where an element came from is a stand-in that may be anything outside the part,
+            // so it can be at most the part's length there too: then the position it names can
+            // be shown in integers not to wrap (decision d-0e28a97e).
+            does.push(count.ult(&from).not());
             if !positions.iter().any(|other| other.same(&source)) {
                 positions.push(source);
             }
@@ -687,6 +691,19 @@ fn task(p: &Problem, from: &Start, path: &Path, heads: &[Head], measured: bool) 
         }
         End::Fault(_) | End::Unsupported(_) => other(E::bool(false)),
     }
+    // Each goal about any position, once where both are in the slice, where their addresses
+    // can be shown in integers not to wrap, and once where one is not (decision d-0e28a97e).
+    if call.pointers().next().is_some() {
+        let len = call.len(0);
+        let inside = any_p.ult(&len).and(&any_q.ult(&len));
+        let mentions = |g: &Goal| g.holds.mentions(|name| name == "p" || name == "q");
+        let (split, kept): (Vec<Goal>, Vec<Goal>) = goals.into_iter().partition(mentions);
+        goals = kept;
+        for g in split {
+            goals.push(Goal { about: g.about.clone(), holds: inside.implies(&g.holds) });
+            goals.push(Goal { about: g.about, holds: inside.not().implies(&g.holds) });
+        }
+    }
 
     let mut always = path.cond.and(&p.guarantees(std::slice::from_ref(path)));
     for fact in from.head.iter().flat_map(|h| &h.facts) {
@@ -755,6 +772,14 @@ pub fn wrong(p: &Problem, from: Option<&Head>, paths: &[Path], heads: &[Head], s
         let goals: Vec<Goal> = goals.into_iter().filter(|g| !all.contains(&g.about) && !matches!(g.about, About::Call(_))).collect();
         let task = Task { given, goals };
         let began = std::time::Instant::now();
+        if std::env::var_os("RUSTLE_TRACE").is_some() && !path.state.recursions.is_empty() {
+            for (i, g) in task.goals.iter().enumerate() {
+                match g.about {
+                    About::Fact(h, f) => eprintln!("  goal {i} of a path with a call to itself: {:?}", heads[h].facts[f]),
+                    other => eprintln!("  goal {i} of a path with a call to itself: {other:?}"),
+                }
+            }
+        }
         let answers = decide(&task, seconds, false);
         if std::env::var_os("RUSTLE_TRACE").is_some() && began.elapsed().as_secs() >= 5 {
             let to = if let End::Cut(pc) = path.end { p.describe(pc) } else { "?".into() };

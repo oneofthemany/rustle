@@ -1,6 +1,7 @@
 //! Asks Z3 whether a property holds for all inputs.
 
 use crate::expr::{E, Env, Smt, applied};
+use crate::ints::{Ints, translate};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -191,6 +192,140 @@ fn parse_values(text: &str) -> Option<HashMap<String, u128>> {
 
 type Found = Result<Option<Env>, String>;
 
+/// How long Z3 has for each question in integers, in milliseconds, how many rounds, and how
+/// long the integer route may take in all before the question goes to bitvectors.
+const INT_MS: u32 = 5000;
+const ROUNDS: usize = 30;
+const INT_TOTAL: Duration = Duration::from_secs(15);
+
+fn check(to: &mut ChildStdin, from: &mut BufReader<ChildStdout>, script: &str) -> Option<bool> {
+    writeln!(to, "{script}(check-sat)").ok()?;
+    to.flush().ok()?;
+    let mut answer = String::new();
+    from.read_line(&mut answer).ok()?;
+    match answer.trim() {
+        "unsat" => Some(true),
+        "sat" | "unknown" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the question that `ints` translates cannot be true, shown in integers in rounds
+/// (see `ints`, decision d-c967f347). An unclear answer or an error is a no, and the question
+/// is then asked in bitvectors.
+fn in_integers(ints: &Ints) -> bool {
+    let _permit = Permit::wait();
+    let Ok(mut child) = Command::new(z3_path()).arg("-in").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
+        return false;
+    };
+    let (mut to, mut from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+    let began = std::time::Instant::now();
+    let mut rounds = || -> Option<bool> {
+        writeln!(to, "(set-option :timeout {INT_MS})\n{}", ints.base).ok()?;
+        let n = ints.ranges.len();
+        let (mut exact, mut wrapped) = (vec![false; n], vec![false; n]);
+        let trace = std::env::var_os("RUSTLE_INTS_TRACE");
+        for _ in 0..ROUNDS {
+            // Which operations wrap, and the parts whose operations are all exact.
+            let mut script = String::from("(push)\n");
+            for (r, w) in wrapped.iter().enumerate() {
+                script.push_str(&if *w { format!("(assert w!{r})\n") } else { format!("(assert (not w!{r}))\n") });
+            }
+            for (part, ops) in &ints.parts {
+                if ops.iter().all(|o| exact[*o]) {
+                    script.push_str(&format!("(assert {part})\n"));
+                }
+            }
+            if check(&mut to, &mut from, &script)? {
+                return Some(true);
+            }
+            let open: Vec<usize> = (0..n).filter(|r| !exact[*r]).collect();
+            let mut held = vec![false; n];
+            if !open.is_empty() {
+                let any = open.iter().map(|r| format!("(not {})", ints.ranges[*r].0)).collect::<Vec<_>>().join(" ");
+                if check(&mut to, &mut from, &format!("(push)\n(assert (or false {any}))\n"))? {
+                    open.iter().for_each(|r| held[*r] = true);
+                    writeln!(to, "(pop)").ok()?;
+                } else {
+                    writeln!(to, "(pop)").ok()?;
+                    for r in &open {
+                        if began.elapsed() > INT_TOTAL {
+                            if trace.is_some() {
+                                eprintln!("ints: out of time");
+                            }
+                            return Some(false);
+                        }
+                        let range = &ints.ranges[*r].0;
+                        held[*r] = check(&mut to, &mut from, &format!("(push)\n(assert (not {range}))\n"))?;
+                        writeln!(to, "(pop)").ok()?;
+                    }
+                }
+            }
+            // In range, with every operation under it: operations come after those under them.
+            let below_exact = |r: usize, exact: &[bool]| ints.ranges[r].1.iter().all(|o| *o == r || exact[*o]);
+            let mut new = false;
+            for r in &open {
+                if held[*r] && below_exact(*r, &exact) {
+                    exact[*r] = true;
+                    new = true;
+                }
+            }
+            if !new {
+                // The lowest operations not shown in range wrap, and are then exact (d-208584f2).
+                let before = exact.clone();
+                for r in &open {
+                    if below_exact(*r, &before) {
+                        (wrapped[*r], exact[*r], new) = (true, true, true);
+                    }
+                }
+            }
+            writeln!(to, "(pop)").ok()?;
+            if !new {
+                if trace.is_some() {
+                    let wraps = wrapped.iter().filter(|w| **w).count();
+                    let note = format!("sat with every operation exact, {wraps} of {n} wrapped, {:.1} s", began.elapsed().as_secs_f64());
+                    eprintln!("ints: {note}");
+                    INTS_NOTE.with(|n| *n.borrow_mut() = note);
+                }
+                return Some(false);
+            }
+        }
+        if trace.is_some() {
+            eprintln!("ints: out of rounds");
+        }
+        Some(false)
+    };
+    let proven = rounds() == Some(true);
+    let _ = child.kill();
+    let _ = child.wait();
+    if proven {
+        INT_PROOFS.fetch_add(1, Relaxed);
+    }
+    proven
+}
+
+/// How many questions were shown in integers.
+static INT_PROOFS: AtomicUsize = AtomicUsize::new(0);
+pub fn integer_proofs() -> usize {
+    INT_PROOFS.load(Relaxed)
+}
+
+/// The answer to `question`, in integers if that shows it cannot be true.
+fn find_either(ints: Option<&Ints>, question: &Smt, seconds: u32) -> Found {
+    INTS_NOTE.with(|n| *n.borrow_mut() = if ints.is_none() { "not translated".into() } else { "timed out or failed".into() });
+    if ints.is_some_and(in_integers) {
+        INTS_NOTE.with(|n| *n.borrow_mut() = "proven".into());
+        Ok(None)
+    } else {
+        find_or_recall(question, seconds)
+    }
+}
+
+thread_local! {
+    /// For the trace: what the integers said about the last question this thread asked.
+    static INTS_NOTE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 static FAILURE: OnceLock<String> = OnceLock::new();
 
 /// Why Z3 could not be run, or broke down, the first time that it did. Running out of time
@@ -253,13 +388,14 @@ fn find(question: &Smt, seconds: u32) -> Found {
 /// Gives the first counterexample that it finds, if any.
 fn prove_each(properties: &[E], seconds: u32) -> Result<Answer, String> {
     let questions: Vec<Smt> = properties.iter().map(|p| p.not().to_smt()).collect();
+    let ints: Vec<Option<Ints>> = properties.iter().map(|p| translate(&p.not())).collect();
     let answers: Vec<OnceLock<Found>> = questions.iter().map(|_| OnceLock::new()).collect();
     let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
     let work = || {
         while !stop.load(Relaxed) {
             let i = next.fetch_add(1, Relaxed);
             let Some(question) = questions.get(i) else { break };
-            let answer = find_or_recall(question, seconds);
+            let answer = find_either(ints[i].as_ref(), question, seconds);
             if !matches!(answer, Ok(None)) {
                 stop.store(true, Relaxed);
             }
@@ -352,6 +488,9 @@ pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<
     let mut answers: Vec<Option<Result<Answer, String>>> = goals.iter().map(|_| None).collect();
     let mut waiting: VecDeque<usize> = (0..goals.len()).collect();
     let mut running = 0;
+    // For the trace: how often Z3 was asked about each goal, and for how long in all.
+    let (mut asked, mut spent) = (vec![0usize; goals.len()], vec![0f64; goals.len()]);
+    let mut notes = vec![String::new(); goals.len()];
     let (tell, told) = mpsc::channel();
     std::thread::scope(|scope| loop {
         while running < PARALLEL
@@ -366,14 +505,23 @@ pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<
                 continue;
             }
             let (question, tell) = (property.not().to_smt(), tell.clone());
-            scope.spawn(move || tell.send((i, find_or_recall(&question, seconds))));
+            let ints = translate(&property.not());
+            scope.spawn(move || {
+                let began = std::time::Instant::now();
+                let found = find_either(ints.as_ref(), &question, seconds);
+                let note = INTS_NOTE.with(|n| n.borrow().clone());
+                tell.send((i, found, began.elapsed().as_secs_f64(), note))
+            });
             running += 1;
         }
         if running == 0 {
             break;
         }
-        let (i, found): (usize, Found) = told.recv().expect("there is a sender");
+        let (i, found, took, note): (usize, Found, f64, String) = told.recv().expect("there is a sender");
+        notes[i] = note;
         running -= 1;
+        asked[i] += 1;
+        spent[i] += took;
         if answers[i].is_some() {
             continue;
         }
@@ -421,6 +569,17 @@ pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<
             waiting.clear();
         }
     });
+    if std::env::var_os("RUSTLE_TRACE").is_some() {
+        for i in (0..goals.len()).filter(|i| spent[*i] >= 2.0) {
+            let how = match &answers[i] {
+                Some(Ok(Answer::Proven)) => "proven".to_string(),
+                Some(Ok(Answer::Refuted(_))) => "refuted".to_string(),
+                Some(Err(why)) => why.clone(),
+                None => "undecided".to_string(),
+            };
+            eprintln!("    goal {i}: {how}, asked {} times, {:.1} s, with {} of {} given; integers last: {}", asked[i], spent[i], chosen[i].len(), others.len(), notes[i]);
+        }
+    }
     let missing = || Err("it was not decided whether this is right".to_string());
     answers.into_iter().map(|a| a.unwrap_or_else(missing)).collect()
 }
@@ -432,6 +591,67 @@ mod tests {
 
     fn nothing_given() -> Given {
         Given { always: E::bool(true), others: vec![] }
+    }
+
+    /// Random questions about two 8-bit values, one seen unsigned and one signed, with
+    /// additions and shifts that may wrap. Each is tried with all 65536 values: a question that
+    /// can be true must never be shown in integers not to be, and some that cannot be are.
+    #[test]
+    fn integers_prove_nothing_false() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        fn value(depth: u32, next: &mut dyn FnMut(u64) -> u64) -> E {
+            let leaf = |next: &mut dyn FnMut(u64) -> u64| match next(3) {
+                0 => E::var("arg0", 8),
+                1 => E::var("x", 8),
+                _ => E::konst([0, 1, 2, 3, 4, 100, 127, 128, 200, 255][next(10) as usize], 8),
+            };
+            if depth == 0 {
+                return leaf(next);
+            }
+            let a = value(depth - 1, next);
+            match next(12) {
+                11 => a.bits(2, 4).concat(&value(depth - 1, next).low(4)),
+                0 | 1 => a.add(&value(depth - 1, next)),
+                2 => a.sub(&value(depth - 1, next)),
+                3 => a.shift(Bin::Shl, 1 + next(3) as u32),
+                4 => a.shift(Bin::Lshr, 1 + next(3) as u32),
+                5 => a.shift(Bin::Ashr, 1 + next(3) as u32),
+                6 => a.and(&E::konst([1, 3, 7, 15, 127][next(5) as usize], 8)),
+                7 => a.bin(Bin::Mul, &E::konst([2, 3, 255, 5][next(4) as usize], 8)),
+                8 => a.not(),
+                9 => a.low(4).zext(8),
+                _ => a.low(4).sext(8),
+            }
+        }
+        fn test(next: &mut dyn FnMut(u64) -> u64) -> E {
+            let (a, b) = (value(2, next), value(2, next));
+            match next(4) {
+                0 => a.ult(&b),
+                1 => a.slt(&b),
+                2 => a.eq(&b),
+                _ => a.eq(&b).not(),
+            }
+        }
+        let (mut proven, mut impossible) = (0, 0);
+        for _ in 0..400 {
+            let parts = 1 + next(3);
+            let question = (0..parts).fold(E::bool(true), |q, _| q.and(&test(&mut next)));
+            let can_be_true = (0..65536u128).any(|v| {
+                let env: Env = [("arg0".to_string(), v & 255), ("x".to_string(), v >> 8)].into();
+                question.eval(&env) == Some(1)
+            });
+            impossible += !can_be_true as usize;
+            if translate(&question).is_some_and(|ints| in_integers(&ints)) {
+                assert!(!can_be_true, "shown impossible in integers but can be true: {question:?}");
+                proven += 1;
+            }
+        }
+        eprintln!("{proven} of {impossible} impossible questions of 400 shown in integers");
+        assert!(proven > 10, "only {proven} of {impossible} impossible questions shown in integers");
     }
 
     #[test]

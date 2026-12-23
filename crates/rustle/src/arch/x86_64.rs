@@ -195,6 +195,24 @@ fn execute(st: &mut State, i: &Instruction) -> Result<(), Stop> {
             st.flags[OF] = lost;
             return Ok(());
         }
+        // RDX:RAX divided by the operand: the quotient goes to RAX and the remainder to RDX.
+        // A divisor of 0, or a quotient too big for RAX, raises #DE: both are RDX >= divisor.
+        M::Div if i.code() == Code::Div_rm64 => {
+            let divisor = read(st, i, 0, 64)?;
+            let (high, low) = (st.regs[RDX].clone(), st.regs[RAX].clone());
+            let why = "raises #DE, by dividing by 0 or into a quotient wider than 64 bits";
+            st.needs.push((high.ult(&divisor), why.into()));
+            let quotient = if high.as_const() == Some(0) {
+                low.bin(Bin::Udiv, &divisor)
+            } else {
+                high.concat(&low).bin(Bin::Udiv, &divisor.zext(128)).low(64)
+            };
+            // The high half is a multiple of 2^64, which the low 64 bits don't see.
+            st.regs[RDX] = low.sub(&quotient.bin(Bin::Mul, &divisor));
+            st.regs[RAX] = quotient;
+            st.flags = (0..5).map(|_| st.undefined(1)).collect();
+            return Ok(());
+        }
         // The forms with two or three operands, which keep the low half.
         M::Imul if i.op_count() > 1 => {
             let w = operand_width(i, 0)?;

@@ -8,6 +8,7 @@ use rustle::cases::Case;
 use rustle::corrupt::{self, Accepted};
 use rustle::expr::{E, Env, applied};
 use rustle::objfile;
+use std::cell::Cell;
 use std::rc::Rc;
 use unicorn_engine::{Arch as UcArch, Mode, Prot, RegisterX86, Unicorn};
 
@@ -85,8 +86,40 @@ fn emulator() -> Unicorn<'static, ()> {
 
 /// Runs one instruction on both from random states. False if it isn't modelled, or the
 /// model says that it goes outside of the memory that it may use.
-fn compare(uc: &mut Unicorn<()>, rng: &mut Rng, code: &[u8], memory: Memory) -> bool {
+fn compare(uc: &mut Unicorn<'static, ()>, rng: &mut Rng, code: &[u8], memory: Memory) -> bool {
+    let (matched, faulted) = compare_with(uc, rng, code, memory, None, false);
+    matched + faulted > 0
+}
+
+/// The need that an instruction raises #DE without.
+fn fault(why: &str) -> Option<u64> {
+    if why.contains("#DE") {
+        Some(0)
+    } else if why.contains("#GP") {
+        Some(13)
+    } else {
+        None
+    }
+}
+
+/// How many inputs raise #GP in both.
+static GP_IN_BOTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Like `compare`, but `set` may choose some of the registers, which leaves RCX unknown to
+/// the model, and `rdx_zero` makes RDX a known 0. Counts the inputs on which both agree, and those on which the model says that
+/// #DE is raised and QEMU raises an exception.
+fn compare_with(
+    uc: &mut Unicorn<'static, ()>,
+    rng: &mut Rng,
+    code: &[u8],
+    memory: Memory,
+    set: Option<&dyn Fn(&mut Rng, &mut [u64; 16])>,
+    rdx_zero: bool,
+) -> (u32, u32) {
     let mut entry = State::unknown(Arch::X86_64, "s");
+    if rdx_zero {
+        entry.regs[2] = E::konst(0, 64);
+    }
     if memory == Memory::Lent {
         let start = entry.regs[5].sub(&E::konst(LENT_SIZE as u128 / 2, 64));
         entry.lent.regions = Rc::new(vec![Region { start, size: E::konst(LENT_SIZE as u128, 64), writable: true }]);
@@ -100,18 +133,24 @@ fn compare(uc: &mut Unicorn<()>, rng: &mut Rng, code: &[u8], memory: Memory) -> 
         }
     }
     // Shifts by CL are only modelled if that is known.
-    let known_count = (memory == Memory::None && rng.next() & 1 == 0).then(|| rng.value());
+    let known_count = (memory == Memory::None && set.is_none() && rng.next() & 1 == 0).then(|| rng.value());
     if let Some(count) = known_count {
         entry.regs[1] = E::konst(count as u128, 64);
     }
     let mut st = entry.clone();
-    let Ok(next) = Arch::X86_64.step(&code.to_vec().into(), 0, &entry, &mut st) else { return false };
+    let Ok(next) = Arch::X86_64.step(&code.to_vec().into(), 0, &entry, &mut st) else { return (0, 0) };
     uc.mem_write(CODE, code).unwrap();
     uc.ctl_remove_cache(CODE, CODE + 0x1000).unwrap();
-    let mut compared = false;
+    let (mut matched, mut faulted) = (0, 0);
     for _ in 0..4 {
         let mut before: [u64; 16] = std::array::from_fn(|_| rng.value());
         before[1] = known_count.unwrap_or(before[1]);
+        if let Some(set) = set {
+            set(rng, &mut before);
+        }
+        if rdx_zero {
+            before[2] = 0;
+        }
         let flags = rng.next();
         let mut env = Env::new();
         let entry_rsp = if memory != Memory::None { TOP } else { before[4] };
@@ -147,11 +186,47 @@ fn compare(uc: &mut Unicorn<()>, rng: &mut Rng, code: &[u8], memory: Memory) -> 
             env.insert(format!("s_f{f}"), value as u128);
         }
         uc.reg_write(R::EFLAGS, eflags).unwrap();
-        if st.needs.iter().any(|(ok, _)| ok.eval(&env) != Some(1)) {
+        let context = format!("{code:02x?} from {before:x?}, eflags {eflags:x}");
+        let broken: Vec<_> = st.needs.iter().filter(|(ok, _)| ok.eval(&env) != Some(1)).collect();
+        // The model lends less memory than QEMU maps, but a divide error has to be the same.
+        let faults: Vec<Option<u64>> = broken.iter().map(|(_, why)| fault(why)).collect();
+        // This QEMU does not check the alignment of SSE operands, which the CPU does: such
+        // inputs are counted, and only the aligned ones are compared.
+        if !faults.is_empty() && faults.iter().all(|f| *f == Some(13)) {
+            GP_IN_BOTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
-        compared = true;
-        let context = format!("{code:02x?} from {before:x?}, eflags {eflags:x}");
+        if !faults.is_empty() && faults.iter().all(|f| f.is_some() && *f == faults[0]) {
+            // Without a hook, QEMU goes on through a table of handlers that isn't there.
+            let raised = Rc::new(Cell::new(None));
+            let seen = raised.clone();
+            let hook = uc
+                .add_intr_hook(move |uc, vector| {
+                    seen.set(Some(vector));
+                    uc.emu_stop().unwrap();
+                })
+                .unwrap();
+            // With a count of 1, QEMU stops before it takes the exception, so it runs to the
+            // instruction after instead.
+            let Next::Goto(after) = &next else { unreachable!("only DIV and aligned moves raise a fault") };
+            let result = uc.emu_start(CODE, CODE + after, 0, 0);
+            uc.remove_hook(hook).unwrap();
+            let (rip, rax, rdx) = (uc.reg_read(R::RIP).unwrap(), uc.reg_read(R::RAX).unwrap(), uc.reg_read(R::RDX).unwrap());
+            // QEMU keeps the exception that it never delivered, and makes the next one a
+            // double fault, so it starts again.
+            *uc = emulator();
+            uc.mem_write(CODE, code).unwrap();
+            assert_eq!(raised.get().map(u64::from), faults[0], "QEMU raises another exception or none on {context}, but the model does ({result:?}, then RIP {rip:#x}, RAX {rax:#x}, RDX {rdx:#x})");
+            faulted += 1;
+            if faults[0] == Some(13) {
+                GP_IN_BOTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            continue;
+        }
+        if !broken.is_empty() {
+            continue;
+        }
+        matched += 1;
         let result = uc.emu_start(CODE, CODE + 0xfff, 0, 1);
         if let Next::Call { to, .. } = &next {
             // There is rarely any code there. What a call pushes is tested with whole programs.
@@ -203,7 +278,7 @@ fn compare(uc: &mut Unicorn<()>, rng: &mut Rng, code: &[u8], memory: Memory) -> 
         };
         assert_eq!(CODE + to, uc.reg_read(R::RIP).unwrap(), "RIP after {context}");
     }
-    compared
+    (matched, faulted)
 }
 
 #[test]
@@ -225,6 +300,8 @@ fn instructions_match_qemu() {
     classes.push(("shifts and rotates".into(), one(&[0xc1, 0xd1, 0xd3]), 200));
     classes.push(("not, neg, test".into(), one(&[0xf6, 0xf7]), 200));
     classes.push(("wide multiply".into(), one(&[0xf7]), 500));
+    // Only the 64-bit form, with REX.W, is modelled.
+    classes.push(("divide".into(), one(&[0xf7]), 500));
     classes.push(("inc, dec".into(), one(&[0xfe, 0xff]), 100));
     classes.push(("multiply by an immediate".into(), one(&[0x69, 0x6b]), 500));
     let two = |ops: Vec<u8>| ops.iter().map(|&o| vec![0x0f, o]).collect::<Vec<_>>();
@@ -273,6 +350,9 @@ fn instructions_match_qemu() {
             if name == "wide multiply" {
                 modrm = modrm & 0xc7 | 0x20;
             }
+            if name == "divide" {
+                modrm = modrm & 0xc7 | 0x30;
+            }
             if name.starts_with("push") {
                 // These have no ModRM.
             } else if memory == Memory::Lent {
@@ -304,6 +384,80 @@ fn instructions_match_qemu() {
             s.spawn(move || check(seed, class, memory));
         }
     });
+    println!("{} inputs raise #GP in the model, not compared", GP_IN_BOTH.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// DIV r64 with dividends and divisors chosen to reach the edges: a high RDX, a divisor of 1,
+/// the largest values, and the two ways to raise #DE, a divisor of 0 and a quotient that does
+/// not fit. RDX is also tried as a known 0, which the model divides at 64 bits.
+#[test]
+fn divide_matches_qemu() {
+    const RDX: usize = 2;
+    let mut uc = emulator();
+    let mut rng = Rng(7);
+    // Whether each kind must fault, or must not, when the divisor is neither RAX nor RDX.
+    let kinds: [(&str, Option<bool>, fn(&mut Rng, &mut [u64; 16], usize)); 8] = [
+        ("high RDX", Some(false), |rng, r, d| {
+            r[d] = rng.next() | 1 << 63;
+            r[RDX] = r[d] - 1 - rng.next() % 3;
+            r[0] = rng.next();
+        }),
+        ("divisor 1", Some(false), |rng, r, d| {
+            r[d] = 1;
+            r[RDX] = 0;
+            r[0] = rng.value();
+        }),
+        ("largest", Some(false), |rng, r, d| {
+            r[d] = u64::MAX;
+            r[RDX] = u64::MAX - 1 - rng.next() % 2;
+            r[0] = u64::MAX - rng.next() % 2;
+        }),
+        ("remainder 0", Some(false), |rng, r, d| {
+            r[d] = rng.next() >> 32 | 2;
+            let q = rng.next() >> 33;
+            let n = q as u128 * r[d] as u128;
+            (r[RDX], r[0]) = ((n >> 64) as u64, n as u64);
+        }),
+        ("divide by 0", Some(true), |rng, r, d| {
+            r[d] = 0;
+            r[RDX] = if rng.next() & 1 == 0 { 0 } else { rng.value() };
+        }),
+        ("quotient overflow", Some(true), |rng, r, d| {
+            r[d] = rng.value() | 1;
+            r[RDX] = r[d].saturating_add(rng.next() % 3);
+        }),
+        ("divisor 1, overflow", Some(true), |rng, r, d| {
+            r[d] = 1;
+            r[RDX] = 1 + rng.next() % 100;
+        }),
+        ("random", None, |_, _, _| {}),
+    ];
+    let mut totals = (0, 0);
+    for (name, faults, kind) in kinds {
+        let (mut matched, mut faulted) = (0, 0);
+        for divisor in 0..16 {
+            for rdx_zero in [false, true] {
+                let code = [0x48 | (divisor >> 3) as u8, 0xf7, 0xf0 | (divisor & 7) as u8];
+                let set = move |rng: &mut Rng, r: &mut [u64; 16]| kind(rng, r, divisor);
+                for _ in 0..8 {
+                    let (m, f) = compare_with(&mut uc, &mut rng, &code, Memory::None, Some(&set), rdx_zero);
+                    assert_eq!(m + f, 4, "{name}: {code:02x?} is not modelled");
+                    // RAX and RDX are both a part of the dividend, and RDX may be made 0.
+                    if divisor != 0 && divisor != RDX && !(rdx_zero && faults == Some(true) && name != "divide by 0") {
+                        match faults {
+                            Some(true) => assert_eq!(f, 4, "{name}: {code:02x?} does not always fault"),
+                            Some(false) => assert_eq!(m, 4, "{name}: {code:02x?} faults"),
+                            None => {}
+                        }
+                    }
+                    (matched, faulted) = (matched + m, faulted + f);
+                }
+            }
+        }
+        println!("divide, {name}: {matched} match, {faulted} raise #DE in both");
+        totals = (totals.0 + matched, totals.1 + faulted);
+    }
+    assert!(totals.0 > 1000 && totals.1 > 1000, "{totals:?}");
 }
 
 #[test]
@@ -389,4 +543,35 @@ fn accepted_corruptions_are_harmless_at_o3() {
 #[test]
 fn accepted_corruptions_are_harmless_at_o3_without_simd() {
     accepted_corruptions_are_harmless(Opt::O3Scalar);
+}
+
+/// MOVAPS and MOVDQA in memory need an address that is a multiple of 16, or the CPU raises #GP.
+/// This QEMU does not check that, so the model is checked against the address itself.
+#[test]
+fn aligned_moves_need_alignment() {
+    let mut rng = Rng(7);
+    // Loads and stores of MOVAPS and MOVDQA at [rbp + 0x13].
+    let codes: [&[u8]; 4] = [&[0x0f, 0x28, 0x45, 0x13], &[0x0f, 0x29, 0x4d, 0x13], &[0x66, 0x0f, 0x6f, 0x55, 0x13], &[0x66, 0x0f, 0x7f, 0x5d, 0x13]];
+    for code in codes {
+        let mut entry = State::unknown(Arch::X86_64, "s");
+        let start = entry.regs[5].sub(&E::konst(LENT_SIZE as u128 / 2, 64));
+        entry.lent.regions = Rc::new(vec![Region { start, size: E::konst(LENT_SIZE as u128, 64), writable: true }]);
+        let mut st = entry.clone();
+        Arch::X86_64.step(&code.to_vec().into(), 0, &entry, &mut st).unwrap();
+        let gp: Vec<_> = st.needs.iter().filter(|(_, why)| why.contains("#GP")).collect();
+        assert_eq!(gp.len(), 1, "{code:02x?} has no need for an aligned address");
+        let (mut aligned, mut not) = (0, 0);
+        for _ in 0..400 {
+            let rbp = rng.next();
+            let mut env = Env::new();
+            for i in 0..16 {
+                env.insert(format!("s_r{i}"), if i == 5 { rbp as u128 } else { rng.next() as u128 });
+            }
+            let ok = gp[0].0.eval(&env) == Some(1);
+            assert_eq!(ok, rbp.wrapping_add(0x13) % 16 == 0, "{code:02x?} with RBP {rbp:#x}");
+            if ok { aligned += 1 } else { not += 1 }
+        }
+        println!("{code:02x?}: {aligned} aligned, {not} raise #GP");
+        assert!(aligned > 0 && not > 0);
+    }
 }

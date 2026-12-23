@@ -11,6 +11,7 @@ pub mod corrupt;
 pub mod exec;
 pub mod expr;
 mod guess;
+mod ints;
 mod loops;
 pub mod objfile;
 mod property;

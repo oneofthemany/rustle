@@ -23,8 +23,9 @@ pub enum Bin {
     Slt,
 }
 
+/// What a node is. The crate reads it, in `ints`; only this module builds it.
 #[derive(Debug)]
-enum Op {
+pub(crate) enum Op {
     Var(String),
     Const(u128),
     Not(E),
@@ -470,8 +471,17 @@ impl E {
     }
 
     /// Every distinct node, operands first.
-    fn nodes(&self) -> Vec<E> {
+    /// Each node once, operands before what uses them.
+    pub(crate) fn nodes(&self) -> Vec<E> {
         Self::nodes_of(std::slice::from_ref(self))
+    }
+    /// What this node is.
+    pub(crate) fn op(&self) -> &Op {
+        &self.0.op
+    }
+    /// The same for this node and its copies, and different for every other node alive.
+    pub(crate) fn key(&self) -> usize {
+        Rc::as_ptr(&self.0) as usize
     }
     fn nodes_of(all: &[E]) -> Vec<E> {
         fn visit(e: &E, seen: &mut HashMap<*const Node, ()>, out: &mut Vec<E>) {
