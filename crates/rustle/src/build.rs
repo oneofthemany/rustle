@@ -85,10 +85,18 @@ pub fn subjects_bytes(arch: Arch, opt: Opt) -> Result<Vec<u8>, String> {
 
 /// An object file with what this assembly says, in the syntax that Rust uses.
 pub fn assemble(arch: Arch, text: &str) -> Result<Vec<u8>, String> {
-    let (path, out) = (unused_path(arch, Opt::O0, ".rs")?, unused_path(arch, Opt::O0, ".o")?);
-    std::fs::write(&path, format!("#![no_std]\ncore::arch::global_asm!(r#\"{text}\"#);")).map_err(|e| e.to_string())?;
-    let mut command = rustc(arch, Opt::O0);
-    command.args(["--crate-name=assembly", "--crate-type=lib", "--emit=obj", "-o"]).arg(&out).arg(&path);
+    compile(arch, Opt::O0, &format!("#![no_std]\ncore::arch::global_asm!(r#\"{text}\"#);"))
+}
+
+/// The source of the subjects.
+pub const SUBJECTS: &str = include_str!("../../subjects/src/lib.rs");
+
+/// The object file for this source of a library.
+pub fn compile(arch: Arch, opt: Opt, source: &str) -> Result<Vec<u8>, String> {
+    let (path, out) = (unused_path(arch, opt, ".rs")?, unused_path(arch, opt, ".o")?);
+    std::fs::write(&path, source).map_err(|e| e.to_string())?;
+    let mut command = rustc(arch, opt);
+    command.args(["--crate-name=source", "--crate-type=lib", "--emit=obj", "-o"]).arg(&out).arg(&path);
     let bytes = run(&mut command, arch).and_then(|()| std::fs::read(&out).map_err(|e| e.to_string()));
     let _ = (std::fs::remove_file(&path), std::fs::remove_file(&out));
     bytes

@@ -746,6 +746,46 @@ fn wrong_sorts_are_not_proven() {
     ]);
 }
 
+/// Changes to the source of quicksort. Each is wrong for a slice of 2 or 3 elements, which has to
+/// be found before any proof is tried, since that takes hours. One goes round for ever instead.
+#[test]
+fn wrong_quicksorts_are_not_proven() {
+    let changes = [
+        // The pivot stays at the end.
+        ("    v.swap(store, last);\n    store\n", "    store\n", true),
+        // The other way around, and as signed numbers.
+        ("if v[i] < pivot {", "if v[i] > pivot {", true),
+        ("if v[i] < pivot {", "if (v[i] as i32) < pivot as i32 {", true),
+        // One element is never looked at, or two are left as they are.
+        ("for i in 0..last {", "for i in 1..last {", true),
+        ("while v.len() > 1 {\n        let middle", "while v.len() > 2 {\n        let middle", true),
+        // An element is lost, and another there twice.
+        ("v.swap(i, store);\n            store += 1;", "v[store] = v[i];\n            store += 1;", true),
+        // It is wrong only for one value.
+        ("if v[i] < pivot {", "if v[i] < pivot && v[i] != 0x1234_0000 {", true),
+        // The pivot is in the right part again, so that may never get shorter.
+        ("        let right = &mut right[1..];\n", "", false),
+    ];
+    std::thread::scope(|s| {
+        for arch in Arch::ALL {
+            // One at a time: a search that runs out of time would go on to the proof.
+            s.spawn(move || {
+                for (old, new, is_small) in changes {
+                    assert_eq!(build::SUBJECTS.matches(old).count(), 1, "{old} is not there once");
+                    let file = build::compile(arch, Opt::O3, &build::SUBJECTS.replace(old, new)).unwrap();
+                    let (code, _) = objfile::function(&file, "quicksort").unwrap();
+                    match meets_spec(arch, &code, spec("quicksort")) {
+                        Verdict::Refuted { .. } => {}
+                        Verdict::Rejected(why) if !is_small => println!("quicksort with {new} for {old}: {why}"),
+                        Verdict::Rejected(why) => panic!("quicksort with {new} for {old} is only rejected: {why}"),
+                        Verdict::Proven => panic!("quicksort with {new} for {old} is wrongly proven"),
+                    }
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn wrong_searches_are_not_proven() {
     let arm = "mov x3, #0; mov x4, x1

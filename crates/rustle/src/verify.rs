@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::ops::RangeInclusive;
 
 pub enum Verdict {
     Proven,
@@ -246,10 +247,17 @@ fn show(e: &E, env: &Env) -> String {
 /// Does this code compute `spec` for every input, touch only its own stack frame and what
 /// it was lent, and follow the calling convention?
 pub fn meets_spec(arch: Arch, code: &Code, spec: &'static Spec) -> Verdict {
+    let search = |lengths| search(&Problem::new(arch, code, spec, "a"), lengths);
+    // The proof of a sort can take hours, also where 2 elements show that it's wrong. With 4,
+    // there are so many orders that looking takes a minute, so that waits (decision d-dd2533b2).
+    let sorts = spec.property.as_ref().is_some_and(|property| property.permutes);
+    if sorts && let Some(wrong) = search(0..=3) {
+        return wrong;
+    }
     let verdict = prove(arch, code, spec);
     match verdict {
         // There may be no proof because it's wrong.
-        Verdict::Rejected(_) => search(&Problem::new(arch, code, spec, "a")).unwrap_or(verdict),
+        Verdict::Rejected(_) => search(if sorts { 4..=4 } else { 0..=23 }).unwrap_or(verdict),
         _ => verdict,
     }
 }
@@ -282,8 +290,8 @@ pub fn functions(arch: Arch, code: &Code, spec: &'static Spec) -> Vec<Arc<Code>>
 }
 
 /// Looks for an input that a function with loops gets wrong, by going around them for some
-/// short lengths. `None` proves nothing.
-fn search(p: &Problem) -> Option<Verdict> {
+/// short lengths, those that are in `lengths`. `None` proves nothing.
+fn search(p: &Problem, lengths: RangeInclusive<u128>) -> Option<Verdict> {
     let straight = p.run((0, p.entry.clone()), Loops::Cut(&BTreeSet::new()));
     if straight.is_ok() && p.spec.fold.is_none() && p.spec.property.is_none() {
         return None;
@@ -294,6 +302,9 @@ fn search(p: &Problem) -> Option<Verdict> {
     let sorts = p.spec.property.as_ref().is_some_and(|property| property.permutes);
     for n in if sorts { &[0, 1, 2, 3, 4][..] } else { &[0, 1, 2, 3, 5, 9, 17, 23] } {
         let n = *n;
+        if !lengths.contains(&n) {
+            continue;
+        }
         let slices = p.call.params().filter(|(_, p)| matches!(p, Param::Slice { .. }));
         let lens: Env = slices.map(|(i, _)| (len_name(i), n)).collect();
         let short = p.assign(&Rc::new(lens.clone()));
