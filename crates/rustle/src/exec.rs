@@ -195,6 +195,8 @@ pub fn run(
         let next = arch.step(&code, pc & OFFSET, entry, &mut state);
         // What the instruction needs comes first: without it, nothing after it can be trusted.
         for (ok, why) in std::mem::take(&mut state.needs) {
+            // On known inputs, an address on the stack is known too (decision d-842552b4).
+            let ok = state.sample.as_ref().map_or(ok.clone(), |env| ok.assign(env));
             if ok.as_const() != Some(1) {
                 let end = End::Fault(format!("{why}, at {}", instances.describe(pc)));
                 paths.push(Path { cond: cond.and(&ok.not()), state: state.clone(), end });
@@ -255,4 +257,30 @@ pub fn run(
     // An input that a need rules out for certain takes no path.
     paths.retain(|p| p.cond.as_const() != Some(0));
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How a run on known inputs of x86-64 `bytes` ends.
+    fn end_of_sample(bytes: &[u8]) -> Result<End, Halt> {
+        let instances = RefCell::new(Instances::new(&Code::from(bytes.to_vec())));
+        let mut entry = State::unknown(Arch::X86_64, "a");
+        entry.sample = Some(std::rc::Rc::new(entry.with_some_stack(&Default::default())));
+        let mut observe = |_: u64, _: &State| {};
+        let mut paths = run(Arch::X86_64, &instances, &entry, (0, entry.clone()), Loops::Known(&mut observe))?;
+        assert_eq!(paths.len(), 1);
+        Ok(paths.remove(0).end)
+    }
+
+    #[test]
+    fn a_sample_knows_how_its_stack_is_aligned() {
+        // movaps [rsp-0x18], xmm0; ret. At entry, rsp is 8 above a multiple of 16.
+        let aligned = end_of_sample(&[0x0f, 0x29, 0x44, 0x24, 0xe8, 0xc3]);
+        assert!(matches!(aligned, Ok(End::Return { .. })), "{aligned:?}");
+        // movaps [rsp-0x10], xmm0; ret
+        let misaligned = end_of_sample(&[0x0f, 0x29, 0x44, 0x24, 0xf0, 0xc3]);
+        assert!(matches!(&misaligned, Ok(End::Fault(why)) if why.contains("not aligned")), "{misaligned:?}");
+    }
 }

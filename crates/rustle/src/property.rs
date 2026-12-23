@@ -249,6 +249,19 @@ pub enum Shape {
     Position(Scale, Term),
     /// An element's value. Any bits above it are zero, or if `garbage`, anything.
     Value { value: Value, garbage: bool },
+    /// The low 64 bits of this, which depends only on the function's start, and anything
+    /// above: what a call leaves in aarch64's v8 to v15 (decision d-cb695838).
+    LowSame(E),
+}
+
+/// What a register holds whose low 64 bits are those of `kept`, with `garbage` above.
+fn low_kept(kept: &E, width: u32, garbage: &str) -> E {
+    E::var(garbage, width - 64).concat(&kept.low(64))
+}
+
+/// Whether `found` has the low 64 bits of `kept`.
+fn low_kept_holds(found: &E, kept: &E) -> E {
+    found.low(64).equals(&kept.low(64))
 }
 
 /// A place where paths are cut, with its invariant.
@@ -395,6 +408,7 @@ impl Shape {
     fn value(&self, view: &View, loc: Loc, garbage: &str) -> E {
         match self {
             Shape::Same(e) => e.clone(),
+            Shape::LowSame(e) => low_kept(e, loc.width(), garbage),
             Shape::Position(Scale::Plain, t) => t.value(view),
             Shape::Position(Scale::Bytes, t) => t.value(view).shift(Bin::Shl, SHIFT),
             Shape::Position(Scale::Address, t) => view.call[0].add(&t.value(view).shift(Bin::Shl, SHIFT)),
@@ -408,6 +422,7 @@ impl Shape {
     fn holds(&self, view: &View, loc: Loc, found: &E) -> E {
         match self {
             Shape::Value { value, garbage: true } => found.low(WIDTH).equals(&value.value(view)),
+            Shape::LowSame(e) => low_kept_holds(found, e),
             _ => found.equals(&self.value(view, loc, "")),
         }
     }
@@ -814,7 +829,7 @@ pub fn is_fixed(e: &E) -> bool {
 /// The proof itself: every path, from the start and from each head, does what it has to.
 fn check(p: &Problem, heads: &[Head], cuts: &BTreeSet<u64>) -> Result<(), String> {
     for head in heads {
-        let same = head.shapes.iter().filter_map(|(_, s)| if let Shape::Same(e) = s { Some(e) } else { None });
+        let same = head.shapes.iter().filter_map(|(_, s)| if let Shape::Same(e) | Shape::LowSame(e) = s { Some(e) } else { None });
         if !same.chain(&head.fixed).all(is_fixed) {
             return Err("an invariant is about something that changes, which is a bug in Rustle".into());
         }
@@ -899,5 +914,26 @@ mod tests {
     #[test]
     fn the_first_of_a_heap_is_its_largest() {
         assert!(top_is_proven(), "Z3 does not prove the step of the induction behind top_of");
+    }
+    #[test]
+    fn only_the_low_half_is_kept() {
+        let (a, b) = (E::var("a", 128), E::var("b", 128));
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let (va, vb, vx) = ((next() as u128) << 64 | next() as u128, (next() as u128) << 64 | next() as u128, next() as u128);
+            let env: crate::expr::Env = [("a".to_string(), va), ("b".to_string(), vb), ("x".to_string(), vx)].into();
+            // What a call leaves holds, whatever is above.
+            assert_eq!(low_kept_holds(&low_kept(&a, 128, "x"), &a).eval(&env), Some(1));
+            assert_eq!(low_kept_holds(&b.bits(64, 64).concat(&a.low(64)), &a).eval(&env), Some(1));
+            // Another low half does not.
+            assert_eq!(low_kept_holds(&b, &a).eval(&env), Some((va as u64 == vb as u64) as u128));
+            assert_eq!(low_kept(&a, 128, "x").eval(&env), Some(vx << 64 | (va as u64) as u128));
+        }
     }
 }

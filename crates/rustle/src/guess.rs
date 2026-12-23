@@ -315,6 +315,14 @@ fn draft(p: &Problem, samples: &[Sample], pc: u64, first: &State, unused: &BTree
         {
             options.push(Shape::Same(E::konst(v, loc.width())));
         }
+        // A call keeps only the low halves of aarch64's v8 to v15, so this is what is left to
+        // try when the proof refutes that the whole register is the same (decision d-cb695838).
+        if loc.width() > 64
+            && let Some(e) = read(first, loc).filter(is_fixed)
+            && envs().zip(&found).all(|(env, v)| e.assign(env).low(64).same(&v.low(64)))
+        {
+            options.push(Shape::LowSame(e));
+        }
         let is_settled = !options.is_empty();
         let slot = shapes.len();
         shapes.push((loc, options));
