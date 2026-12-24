@@ -380,6 +380,9 @@ impl E {
             (Bin::And, Some(c), _) if c == mask(self.width()) => return rhs.clone(),
             (Bin::Or | Bin::Xor | Bin::Shl | Bin::Lshr | Bin::Ashr, _, Some(0)) => return self.clone(),
             (Bin::Or | Bin::Xor, Some(0), _) => return rhs.clone(),
+            // Written as a not, it can be asked about in integers.
+            (Bin::Xor, _, Some(c)) if c == mask(self.width()) => return self.not(),
+            (Bin::Xor, Some(c), _) if c == mask(self.width()) => return rhs.not(),
             (Bin::Eq, None, None) if self.same(rhs) => return E::bool(true),
             (Bin::Xor, None, None) if self.same(rhs) => return E::konst(0, self.width()),
             (Bin::And | Bin::Or, None, None) if self.same(rhs) => return self.clone(),

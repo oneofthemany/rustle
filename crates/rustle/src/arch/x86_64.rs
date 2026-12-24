@@ -70,10 +70,16 @@ fn write(st: &mut State, i: &Instruction, v: &E) -> Result<(), Stop> {
     st.regs[n] = if w >= 32 {
         v.zext(64)
     } else {
-        let keep = E::konst(((1 << w) - 1) as u128, 64).not();
-        st.regs[n].and(&keep).or(&v.zext(64))
+        with_low(&st.regs[n], v)
     };
     Ok(())
+}
+
+/// What a register holds once its low bits are `v`. Written like this, and not with a mask, it can
+/// be asked about in integers (decision d-1a4d3960).
+fn with_low(old: &E, v: &E) -> E {
+    let w = v.width();
+    old.bits(w, 64 - w).concat(v)
 }
 
 pub(super) fn push(st: &mut State, v: &E) -> Result<(), Stop> {
@@ -468,4 +474,20 @@ fn control(code: &Bytes, i: &Instruction, entry: &State, st: &mut State) -> Resu
     }
     execute(st, i)?;
     Ok(Next::Goto(i.next_ip()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::{Answer, prove};
+
+    #[test]
+    fn a_narrow_write_keeps_the_rest() {
+        for w in [8, 16] {
+            let (old, v) = (E::var("old", 64), E::var("v", w));
+            let mask = E::konst((1 << w) - 1, 64).not();
+            let same = with_low(&old, &v).equals(&old.and(&mask).or(&v.zext(64)));
+            assert!(matches!(prove(&same, 10), Ok(Answer::Proven)), "{w} bits");
+        }
+    }
 }
