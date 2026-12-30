@@ -917,6 +917,48 @@ mod tests {
     fn the_first_of_a_heap_is_its_largest() {
         assert!(top_is_proven(), "Z3 does not prove the step of the induction behind top_of");
     }
+
+    /// For every slice of up to 4 elements from 0 to 2, and every heap fact that is true of it,
+    /// what `top_of` says is true as well.
+    #[test]
+    fn what_is_said_about_the_first_of_a_heap_is_true() {
+        let spec = specs::SPECS.iter().find(|s| s.name == "heapsort").expect("it has a spec");
+        let number = |n: usize| E::konst(n as u128, 64);
+        let mut said = 0;
+        for len in 0..=4usize {
+            let env = Rc::new(Env::from([(specs::value_name(0), 4096), (specs::len_name(0), len as u128)]));
+            let call = Call::unknown(spec).assign(&env);
+            for order in 0..3usize.pow(len as u32) {
+                let elements: Vec<usize> = (0..len).map(|i| order / 3usize.pow(i as u32) % 3).collect();
+                let at: Elements = {
+                    let elements = elements.clone();
+                    Rc::new(move |p| {
+                        let value = |v: usize| E::konst(v as u128, WIDTH);
+                        let known = elements.iter().enumerate();
+                        known.fold(value(0), |other, (i, v)| p.eq(&E::konst(i as u128, 64)).ite(&value(*v), &other))
+                    })
+                };
+                let view = View { call: &call, vars: vec![], at, extra: number(0) };
+                let is_true = |e: &E| e.eval(&env).expect("everything is known") == 1;
+                let term = |n: usize| Term { plus: n as i64, ..Term::default() };
+                for (from, to) in (0..=len).flat_map(|from| (0..=len).map(move |to| (from, to))) {
+                    for hole in std::iter::once(None).chain((0..len).map(Some)) {
+                        let fact = Fact::Heap { from: term(from), to: term(to), hole: hole.map(term) };
+                        if !(0..len).all(|p| is_true(&fact.holds(&view, &number(p), &number(0)))) {
+                            continue;
+                        }
+                        for p in 0..len {
+                            let Some(says) = top_of(&fact, &view, &number(p)) else { continue };
+                            assert!(is_true(&says), "{fact:?} of {elements:?} says that {p} is at most the first");
+                            said += usize::from(from == 0 && p < to);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(said > 100, "it says something only {said} times");
+    }
+
     #[test]
     fn only_the_low_half_is_kept() {
         let (a, b) = (E::var("a", 128), E::var("b", 128));

@@ -135,7 +135,7 @@ fn command_rejects_a_corrupted_binary() {
         std::fs::remove_file(&path).unwrap();
         println!("{text}");
         assert_eq!(status, Some(1));
-        assert!(text.contains("WRONG") && text.contains("31 of 32 proven"), "{text}");
+        assert!(text.contains("WRONG") && text.contains("32 of 33 proven"), "{text}");
     }
 }
 
@@ -746,11 +746,33 @@ fn wrong_sorts_are_not_proven() {
     ]);
 }
 
-/// Changes to the source of quicksort. Each is wrong for a slice of 2 or 3 elements, which has to
-/// be found before any proof is tried, since that takes hours. One goes round for ever instead.
+/// Makes each change to the source of a sort, which breaks it: what to replace, by what, and
+/// whether a short slice shows that it is wrong. That has to be found before any proof is tried,
+/// since that takes long. If not, it is enough that there is no proof.
+fn each_source_change_is_noticed(name: &str, changes: &[(&str, &str, bool)]) {
+    std::thread::scope(|s| {
+        for arch in Arch::ALL {
+            // One at a time: a search that runs out of time would go on to the proof.
+            s.spawn(move || {
+                for (old, new, is_small) in changes {
+                    assert_eq!(build::SUBJECTS.matches(old).count(), 1, "{old} is not there once");
+                    let file = build::compile(arch, Opt::O3, &build::SUBJECTS.replace(old, new)).unwrap();
+                    let (code, _) = objfile::function(&file, name).unwrap();
+                    match meets_spec(arch, &code, spec(name)) {
+                        Verdict::Refuted { .. } => {}
+                        Verdict::Rejected(why) if !is_small => println!("{name} with {new} for {old}: {why}"),
+                        Verdict::Rejected(why) => panic!("{name} with {new} for {old} is only rejected: {why}"),
+                        Verdict::Proven => panic!("{name} with {new} for {old} is wrongly proven"),
+                    }
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn wrong_quicksorts_are_not_proven() {
-    let changes = [
+    each_source_change_is_noticed("quicksort", &[
         // The pivot stays at the end.
         ("    v.swap(store, last);\n    store\n", "    store\n", true),
         // The other way around, and as signed numbers.
@@ -765,25 +787,105 @@ fn wrong_quicksorts_are_not_proven() {
         ("if v[i] < pivot {", "if v[i] < pivot && v[i] != 0x1234_0000 {", true),
         // The pivot is in the right part again, so that may never get shorter.
         ("        let right = &mut right[1..];\n", "", false),
-    ];
-    std::thread::scope(|s| {
-        for arch in Arch::ALL {
-            // One at a time: a search that runs out of time would go on to the proof.
-            s.spawn(move || {
-                for (old, new, is_small) in changes {
-                    assert_eq!(build::SUBJECTS.matches(old).count(), 1, "{old} is not there once");
-                    let file = build::compile(arch, Opt::O3, &build::SUBJECTS.replace(old, new)).unwrap();
-                    let (code, _) = objfile::function(&file, "quicksort").unwrap();
-                    match meets_spec(arch, &code, spec("quicksort")) {
-                        Verdict::Refuted { .. } => {}
-                        Verdict::Rejected(why) if !is_small => println!("quicksort with {new} for {old}: {why}"),
-                        Verdict::Rejected(why) => panic!("quicksort with {new} for {old} is only rejected: {why}"),
-                        Verdict::Proven => panic!("quicksort with {new} for {old} is wrongly proven"),
-                    }
-                }
-            });
-        }
-    });
+        // It calls itself with the same slice, for one length that no short slice has.
+        ("while v.len() > 1 {\n        let middle", "if v.len() == 1000 {\n        quicksort(v);\n    }\n    while v.len() > 1 {\n        let middle", false),
+    ]);
+}
+
+#[test]
+fn wrong_heapsorts_are_not_proven() {
+    each_source_change_is_noticed("heapsort", &[
+        // The children are one too low, or one too high. The first has too many paths to find a slice.
+        ("2 * node + 1", "2 * node", false),
+        ("2 * node + 1", "2 * node + 2", true),
+        // Parents are repaired before their children, or the first one isn't.
+        ("(0..len / 2).rev()", "0..len / 2", true),
+        ("(0..len / 2).rev()", "(1..len / 2).rev()", true),
+        // The smaller child, or the second one is forgotten when it is the last, or it may be after the end.
+        ("v[child] < v[child + 1]", "v[child] > v[child + 1]", true),
+        ("child + 1 < end &&", "child + 2 < end &&", true),
+        ("child + 1 < end &&", "child < end &&", true),
+        // The other way around, and as signed numbers.
+        ("v[node] >= v[child]", "v[node] <= v[child]", true),
+        ("v[node] >= v[child]", "v[node] as i32 >= v[child] as i32", true),
+        // An element is lost, and another there twice.
+        ("v.swap(node, child);", "v[node] = v[child];", true),
+        // The first two are left as they are, or what was moved to the end is moved back.
+        ("(1..len).rev()", "(2..len).rev()", true),
+        ("sift_down(v, 0, end);", "sift_down(v, 0, end + 1);", true),
+        // It is wrong only for one value.
+        ("v[node] >= v[child]", "v[node] >= v[child] || v[node] == 0x1234_0000", true),
+        // It is wrong only for one length, which no short slice has.
+        ("sift_down(v, i, len);", "sift_down(v, i, if len == 1000 { 999 } else { len });", false),
+        ("sift_down(v, i, len);", "if len != 1000 || i > 0 {\n            sift_down(v, i, len);\n        }", false),
+    ]);
+}
+
+/// Sorts that then call themselves for a part of less than half, which changes nothing. What such
+/// a call needs is changed only for 1000 elements, which no sample has, so only the proof can
+/// notice.
+#[test]
+fn what_a_call_to_itself_needs_is_proven() {
+    let arm = "stp x29, x30, [sp, #-32]!; stp x19, x20, [sp, #16]; mov x19, x0; mov x20, x1
+        cmp x1, #2; b.lo 9f; mov x2, #1
+        2: ldr w3, [x0, x2, lsl #2]; mov x4, x2
+        3: sub x5, x4, #1; ldr w6, [x0, x5, lsl #2]; cmp w6, w3; b.ls 4f
+        str w6, [x0, x4, lsl #2]; mov x4, x5; cbnz x4, 3b
+        4: str w3, [x0, x4, lsl #2]; add x2, x2, #1; cmp x2, x1; b.ne 2b
+        cmp x1, #3; b.lo 9f; sub x1, x1, #1; lsr x1, x1, #1; movz w9, #1000; cmp x20, x9
+        add x10, x19, #2004; csel x0, x10, x0, eq
+        bl quicksort
+        9: ldp x19, x20, [sp, #16]; ldp x29, x30, [sp], #32; ret";
+    let part = "add x10, x19, #2004; csel x0, x10, x0, eq";
+    each_change_is_noticed(Arch::Aarch64, "quicksort", arm, &[
+        // The same slice again, and a part of exactly half.
+        (part, "csel x1, x20, x1, eq", false),
+        (part, "movz w10, #500; csel x1, x10, x1, eq", false),
+        // One element before the slice, one after it, and not from a whole element.
+        (part, "sub x10, x19, #4; csel x0, x10, x0, eq", false),
+        (part, "add x10, x19, #2008; csel x0, x10, x0, eq", false),
+        (part, "add x10, x19, #2; csel x0, x10, x0, eq", false),
+        // All of it before the slice, which leaves the slice as it should be. The address is only
+        // used where it is a good one, so that nothing else is wrong with the call.
+        (part, "lsr x11, x19, #12; sub x10, x19, #2000; cmp x11, #0; csel x10, x10, x19, ne
+            cmp x20, x9; csel x0, x10, x0, eq", false),
+        // The stack pointer is not aligned.
+        ("bl quicksort", "sub sp, sp, #8; bl quicksort; add sp, sp, #8", false),
+        // It relies on a register that any call may change.
+        ("bl quicksort", "mov x12, #0; bl quicksort; ldr w9, [x19, x12, lsl #2]; str w9, [x19]", false),
+    ]);
+    let x86 = "push rbx; push r12; push rax; mov rbx, rdi; mov r12, rsi
+        cmp rsi, 2; jb 9f; mov ecx, 1
+        2: mov eax, dword ptr [rdi + 4*rcx]; mov rdx, rcx
+        3: mov r8d, dword ptr [rdi + 4*rdx - 4]; cmp r8d, eax; jbe 4f
+        mov dword ptr [rdi + 4*rdx], r8d; dec rdx; jne 3b
+        4: mov dword ptr [rdi + 4*rdx], eax; inc rcx; cmp rcx, rsi; jne 2b
+        cmp rsi, 3; jb 9f; dec rsi; shr rsi; cmp r12, 1000
+        lea r10, [rbx + 2004]; cmove rdi, r10
+        call quicksort
+        9: pop rax; pop r12; pop rbx; ret";
+    let part = "lea r10, [rbx + 2004]; cmove rdi, r10";
+    each_change_is_noticed(Arch::X86_64, "quicksort", x86, &[
+        (part, "cmove rsi, r12", false),
+        (part, "mov r10d, 500; cmove rsi, r10", false),
+        (part, "lea r10, [rbx - 4]; cmove rdi, r10", false),
+        (part, "lea r10, [rbx + 2008]; cmove rdi, r10", false),
+        (part, "lea r10, [rbx + 2]; cmove rdi, r10", false),
+        (part, "mov r11, rbx; lea r10, [rbx - 2000]; shr r11, 12; cmove r10, rbx
+            cmp r12, 1000; cmove rdi, r10", false),
+        ("call quicksort", "push rax; call quicksort; pop rax", false),
+        ("call quicksort", "mov r11d, 0; call quicksort; mov r9d, dword ptr [rbx + 4*r11]; mov dword ptr [rbx], r9d", false),
+    ]);
+    // Another function is not itself, also where it is called the same way. This one changes an
+    // element, for a length that no sample calls it with.
+    let with_helper = |arch: Arch, sort: &str, call: &str, helper: &str| {
+        let sort = sort.replace(&format!("{call} quicksort"), &format!("{call} helper"));
+        meets_spec(arch, &assembled(arch, "quicksort", &[("quicksort", &sort), ("helper", helper)], ""), spec("quicksort"))
+    };
+    proven(with_helper(Arch::Aarch64, arm, "bl", "ret"));
+    proven(with_helper(Arch::X86_64, x86, "call", "ret"));
+    not_proven(with_helper(Arch::Aarch64, arm, "bl", "cmp x1, #499; b.ne 1f; str wzr, [x0]; 1: ret"));
+    not_proven(with_helper(Arch::X86_64, x86, "call", "cmp rsi, 499; jne 1f; mov dword ptr [rdi], 0; 1: ret"));
 }
 
 #[test]
