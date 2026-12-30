@@ -72,7 +72,8 @@ sample inputs, and guesses an invariant from what it sees: what each register an
 holds after `k` elements, or that the lanes of some vector registers add up to the result so
 far. Then Z3 proves by induction that it always holds, and that the
 result follows. The samples and guesses are not trusted, since a bad one only means that there
-is no proof. Then Rustle also looks for a counterexample among some short lengths.
+is no proof. Then Rustle also looks for a counterexample among some short lengths. For a sort,
+whose proof can take long, it tries up to 3 elements before the proof, and 4 after it fails.
 
 ### Searches, sorting and nested loops
 
@@ -82,32 +83,51 @@ and a sort leaves every two elements in order and each value as often as before.
 
 Such a function may have several loops, also inside of each other. Each loop gets an
 invariant about positions: how they compare, which ranges of elements are at most or at least
-some value, which are sorted, and that no value got lost. Z3 proves for every path from one
+some value, which are sorted or a heap, and that no value got lost. Z3 proves for every path from one
 loop to the next that the invariants hold again, for any two positions and any value. It also
 proves that the loops end: on every such path, a list of positions gets smaller, compared from
 its first entry on.
 
+For heapsort, an invariant can say that each element of a range is at most its parent, except
+around the one that is moving. That the first element of a heap is then the largest is a lemma,
+and Z3 proves the step of its induction.
+
+Quicksort calls itself. Rustle doesn't follow such a call, but takes it to do what the spec
+says: its part of the slice is sorted, with the same elements, and nothing else has changed but
+what any call may change. This is induction on the length, so Z3 has to prove for each such call
+that its part is inside of the slice, from a whole element, and less than half as long, and that
+the stack pointer is right. So the calls end, and the stack that they need grows only with the
+number of times that the length can be halved: 8192 bytes for each, which the proof assumes there
+is room for.
+
 `guess.rs` finds the invariants from sample runs and is not trusted. `property.rs` does the proof.
 
 What is trusted: the specs, the instruction semantics in `crates/rustle/src/arch`, the
-symbolic executor with its calls, the induction in `loops.rs` and `property.rs`, how
-`solver.rs` asks its questions, the ELF reader (`object`), the x86 decoder (`iced-x86`), and Z3.
+symbolic executor with its calls, what stands for a call of a function to itself, the induction
+in `loops.rs` and `property.rs`, with the lemma about heaps, how `solver.rs` asks its questions,
+the ELF reader (`object`), the x86 decoder (`iced-x86`), and Z3. In `solver.rs` that includes the
+translation of questions to integers (`ints.rs`), and that a proof counts again when the same
+goal comes back with everything that it was proven from.
 
 ## Limits
 
 - Without a `Property`, loops have to go through slices one element at a time, from the start,
   as `Fold` and `writes` in `specs.rs` describe. Unrolled loops and early exits are fine.
 - With a `Property`, a function takes one slice of 32-bit integers, first, and compares
-  unsigned. The invariants that Rustle can guess fit binary searches and simple sorts in
-  place. Others, such as quicksort, heapsort or a merge, have not been tried. Neither have the
-  sorts of the standard library.
+  unsigned. The invariants that Rustle can guess fit binary searches, simple sorts in place,
+  heapsort and quicksort. Merges and the sorts of the standard library have not been tried.
+- Z3 has limited time for each question, and starts again with other random seeds when it runs
+  out. So a proof can still fail on a slow or busy computer. Quicksort is the hardest: with 20
+  processors it takes from 8 minutes (x86-64 at O3) to 34 (x86-64 without optimization).
 - SIMD is what `rustc` uses by default: NEON, and SSE2 but not AVX. Only integer moves,
   addition, subtraction and bitwise logic are modelled, not comparison, minimum or widening.
   A result that is split over lanes has to be a sum.
 - Multiplication and division only of integers, and not everything about them that is true is
   easy for Z3. x86-64 has no division yet, and shifts there have to be by a constant.
-- No recursion, no calls through a pointer that isn't known, such as `dyn`, and no more than
-  24 nested calls. A function is checked again for each place that calls it, so large programs
+- Recursion only of the function under test itself, if its spec is that of a sort, and each call
+  is for less than half of its slice. So quicksort has to go round again for the longer part. On
+  aarch64, a loop that comes after such a call, but isn't around it, may find no proof.
+- No calls through a pointer that isn't known, such as `dyn`, and no more than 24 nested calls. A function is checked again for each place that calls it, so large programs
   would take long.
 - Of global data, only constants. No array on the stack that is indexed by a variable. All
   stack frames together may have up to 4096 bytes.
