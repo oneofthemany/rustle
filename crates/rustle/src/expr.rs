@@ -1,6 +1,6 @@
 //! Bitvector expressions, shared by every architecture. Booleans are 1 bit wide.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -501,6 +501,32 @@ impl E {
     /// The same for all that are built the same way. Others may share it by accident.
     pub fn hash(&self) -> u64 {
         self.0.hash
+    }
+
+    /// Whether both are built the same way, compared node by node.
+    pub fn is_built_like(&self, other: &E) -> bool {
+        fn visit(a: &E, b: &E, seen: &mut HashSet<(usize, usize)>) -> bool {
+            if a.is_same(b) || seen.contains(&(a.key(), b.key())) {
+                return true;
+            }
+            let alike = match (&a.0.op, &b.0.op) {
+                (Op::Var(a), Op::Var(b)) | (Op::App(a, _), Op::App(b, _)) => a == b,
+                (Op::Const(a), Op::Const(b)) => a == b,
+                (Op::Bin(a, ..), Op::Bin(b, ..)) => a == b,
+                (Op::Extract(a, _), Op::Extract(b, _)) => a == b,
+                (Op::Not(_), Op::Not(_)) | (Op::Ite(..), Op::Ite(..)) | (Op::Concat(..), Op::Concat(..)) => true,
+                (Op::Zext(_), Op::Zext(_)) | (Op::Sext(_), Op::Sext(_)) => true,
+                _ => false,
+            };
+            let alike = alike
+                && (a.width(), a.hash()) == (b.width(), b.hash())
+                && a.children().into_iter().zip(b.children()).all(|(a, b)| visit(a, b, seen));
+            if alike {
+                seen.insert((a.key(), b.key()));
+            }
+            alike
+        }
+        visit(self, other, &mut HashSet::new())
     }
 
     /// Whether any variable's name satisfies `test`.

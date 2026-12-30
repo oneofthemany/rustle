@@ -9,6 +9,11 @@
 //! up, each one proven to be in range, with all those under it, is exact in every bitvector
 //! model of the question, and so is each part made only of those. So if those parts cannot all
 //! be true in integers, the question cannot be true in bitvectors (decision d-c967f347).
+//!
+//! Not every operation has to be in range (`by_core` in `solver.rs`, decision d-64fe2d93). Z3
+//! first says which parts cannot all be true if nothing wraps, and which operations have to be
+//! exact for that. Only those, and those under them, are then proven to be in range. The others
+//! may still wrap, so nothing is said about them.
 
 use crate::expr::{Bin, E, Op};
 use std::collections::{BTreeSet, HashMap};

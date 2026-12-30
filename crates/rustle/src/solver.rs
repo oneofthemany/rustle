@@ -1,8 +1,8 @@
 //! Asks Z3 whether a property holds for all inputs.
 
-use crate::expr::{E, Env, Smt, applied};
+use crate::expr::{Bin, E, Env, Op, Smt, applied};
 use crate::ints::{Ints, translate};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -191,12 +191,21 @@ fn parse_values(text: &str) -> Option<HashMap<String, u128>> {
 }
 
 type Found = Result<Option<Env>, String>;
+/// How an error starts when Z3 worked, but gave no clear answer.
+const UNDECIDED: &str = "Z3 did not decide";
 
 /// How long Z3 has for each question in integers, in milliseconds, how many rounds, and how
 /// long the integer route may take in all before the question goes to bitvectors.
 const INT_MS: u32 = 5000;
 const ROUNDS: usize = 30;
 const INT_TOTAL: Duration = Duration::from_secs(15);
+/// How long it may take the first time, before the core method.
+const FIRST_INTS: Duration = Duration::from_secs(3);
+/// The same if it is known which operations matter.
+const CORE_TOTAL: Duration = Duration::from_secs(45);
+/// How many seconds bitvectors have for a question before integers. Most that they can answer
+/// take them less than this, and many of those would use up all the time that integers have.
+const FIRST_BITS: u32 = 1;
 
 fn check(to: &mut ChildStdin, from: &mut BufReader<ChildStdout>, script: &str) -> Option<bool> {
     writeln!(to, "{script}(check-sat)").ok()?;
@@ -210,10 +219,108 @@ fn check(to: &mut ChildStdin, from: &mut BufReader<ChildStdout>, script: &str) -
     }
 }
 
+/// The numbers of the parts and of the operations that matter if no operation wraps, if the
+/// question then cannot be true.
+fn core(to: &mut ChildStdin, from: &mut BufReader<ChildStdout>, ints: &Ints) -> Option<Option<(Vec<usize>, Vec<usize>)>> {
+    let mut script = String::from("(push)\n");
+    (0..ints.ranges.len()).for_each(|r| script.push_str(&format!("(assert (! (not w!{r}) :named core-op-{r}))\n")));
+    for (i, (part, _)) in ints.parts.iter().enumerate() {
+        script.push_str(&format!("(assert (! {part} :named core-part-{i}))\n"));
+    }
+    if !check(to, from, &script)? {
+        return Some(None);
+    }
+    writeln!(to, "(get-unsat-core)\n(pop)").ok()?;
+    to.flush().ok()?;
+    let mut names = String::new();
+    while names.is_empty() || names.matches('(').count() > names.matches(')').count() {
+        if from.read_line(&mut names).ok()? == 0 {
+            return None;
+        }
+    }
+    let (mut parts, mut ops) = (vec![], vec![]);
+    for name in names.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|n| !n.is_empty()) {
+        if let Some(i) = name.strip_prefix("core-part-") {
+            parts.push(i.parse().ok()?);
+        } else {
+            ops.push(name.strip_prefix("core-op-")?.parse().ok()?);
+        }
+    }
+    Some(Some((parts, ops)))
+}
+
+/// Whether the question that `ints` translates cannot be true, shown in integers with only the
+/// operations that matter in range (decision d-64fe2d93). The others keep their switches open: a
+/// bitvector model of the question is an integer model in which they wrap.
+fn by_core(ints: &Ints) -> bool {
+    let _permit = Permit::wait();
+    let Ok(mut child) = Command::new(z3_path()).arg("-in").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
+        return false;
+    };
+    let (mut to, mut from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+    let began = std::time::Instant::now();
+    let mut rounds = || -> Option<bool> {
+        writeln!(to, "(set-option :timeout {INT_MS})\n(set-option :produce-unsat-cores true)\n{}", ints.base).ok()?;
+        let Some((core_parts, core_ops)) = core(&mut to, &mut from, ints)? else { return Some(false) };
+        // To be in range means something only once those under it are.
+        let needed: BTreeSet<usize> = core_ops.iter().flat_map(|r| &ints.ranges.get(*r).expect("an operation").1).copied().collect();
+        let mut exact = vec![false; ints.ranges.len()];
+        let mut open: Vec<usize> = needed.iter().copied().collect();
+        while !open.is_empty() {
+            let mut script = String::from("(push)\n");
+            needed.iter().for_each(|r| script.push_str(&format!("(assert (not w!{r}))\n")));
+            for (part, ops) in &ints.parts {
+                if ops.iter().all(|o| exact[*o] || !needed.contains(o)) {
+                    script.push_str(&format!("(assert {part})\n"));
+                }
+            }
+            writeln!(to, "{script}").ok()?;
+            let any = open.iter().map(|r| format!("(not {})", ints.ranges[*r].0)).collect::<Vec<_>>().join(" ");
+            let all_held = check(&mut to, &mut from, &format!("(push)\n(assert (or false {any}))\n"))?;
+            writeln!(to, "(pop)").ok()?;
+            let mut held = vec![];
+            for r in &open {
+                if began.elapsed() > CORE_TOTAL {
+                    return Some(false);
+                }
+                let one = |to: &mut ChildStdin, from: &mut BufReader<ChildStdout>| {
+                    let is_in = check(to, from, &format!("(push)\n(assert (not {}))\n", ints.ranges[*r].0))?;
+                    writeln!(to, "(pop)").ok()?;
+                    Some(is_in)
+                };
+                if all_held || one(&mut to, &mut from)? {
+                    held.push(*r);
+                }
+            }
+            writeln!(to, "(pop)").ok()?;
+            // In range, with every operation under it: operations come after those under them.
+            for r in held {
+                exact[r] = ints.ranges[r].1.iter().all(|o| *o == r || exact[*o]);
+            }
+            let before = open.len();
+            open.retain(|r| !exact[*r]);
+            if open.len() == before {
+                return Some(false);
+            }
+        }
+        let mut script = String::from("(push)\n");
+        needed.iter().for_each(|r| script.push_str(&format!("(assert (not w!{r}))\n")));
+        core_parts.iter().for_each(|i| script.push_str(&format!("(assert {})\n", ints.parts[*i].0)));
+        check(&mut to, &mut from, &script)
+    };
+    let proven = rounds() == Some(true);
+    let _ = child.kill();
+    let _ = child.wait();
+    if proven {
+        INT_PROOFS.fetch_add(1, Relaxed);
+    }
+    proven
+}
+
 /// Whether the question that `ints` translates cannot be true, shown in integers in rounds
 /// (see `ints`, decision d-c967f347). An unclear answer or an error is a no, and the question
 /// is then asked in bitvectors.
-fn in_integers(ints: &Ints) -> bool {
+fn in_integers(ints: &Ints, total: Duration) -> bool {
     let _permit = Permit::wait();
     let Ok(mut child) = Command::new(z3_path()).arg("-in").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
         return false;
@@ -249,7 +356,7 @@ fn in_integers(ints: &Ints) -> bool {
                 } else {
                     writeln!(to, "(pop)").ok()?;
                     for r in &open {
-                        if began.elapsed() > INT_TOTAL {
+                        if began.elapsed() > total {
                             if trace.is_some() {
                                 eprintln!("ints: out of time");
                             }
@@ -313,12 +420,21 @@ pub fn integer_proofs() -> usize {
 /// The answer to `question`, in integers if that shows it cannot be true.
 fn find_either(ints: Option<&Ints>, question: &Smt, seconds: u32) -> Found {
     INTS_NOTE.with(|n| *n.borrow_mut() = if ints.is_none() { "not translated".into() } else { "timed out or failed".into() });
-    if ints.is_some_and(in_integers) {
-        INTS_NOTE.with(|n| *n.borrow_mut() = "proven".into());
+    let proven = |note: &str| {
+        INTS_NOTE.with(|n| *n.borrow_mut() = note.into());
         Ok(None)
-    } else {
-        find_or_recall(question, seconds)
+    };
+    let Some(ints) = ints else { return find_or_recall(question, seconds) };
+    if let Ok(answer) = find_or_recall(question, seconds.min(FIRST_BITS)) {
+        return Ok(answer);
     }
+    if in_integers(ints, FIRST_INTS) {
+        return proven("proven");
+    }
+    if by_core(ints) {
+        return proven("proven by the core");
+    }
+    if in_integers(ints, INT_TOTAL) { proven("proven") } else { find_or_recall(question, seconds) }
 }
 
 thread_local! {
@@ -370,7 +486,7 @@ fn find(question: &Smt, seconds: u32) -> Found {
     match answer.as_str() {
         "unsat" => return Ok(None),
         "sat" => {}
-        other => return Err(format!("Z3 did not decide: {other}")),
+        other => return Err(format!("{UNDECIDED}: {other}")),
     }
     let values = parse_values(&values).ok_or_else(|| format!("cannot read Z3's model: {values}"))?;
     let known = |name: &String| values.get(name).copied().ok_or("Z3's model is incomplete");
@@ -461,12 +577,62 @@ pub struct Given {
 
 /// How many of the others are added at a time.
 const STEP: usize = 8;
+/// How often a goal is started again after time ran out, each time with another seed. Which
+/// counterexamples Z3 gives decides which others are added, and some of those make a question
+/// that takes minutes instead of seconds (decision d-64fe2d93).
+const NEW_TRIES: usize = 3;
 
 /// For each goal, by its hash, the hashes of the others that the last proof of it used. Only a
 /// hint: it makes no difference to what is proved.
 static USED: LazyLock<Mutex<HashMap<u64, HashSet<u64>>>> = LazyLock::new(Default::default);
 /// For how many goals they are kept. After that, only for these.
 const MOST_HINTS: usize = 50_000;
+
+/// A goal, and what it was proven from.
+struct Shown {
+    goal: E,
+    premises: Vec<E>,
+}
+
+thread_local! {
+    /// The last proofs of each goal, by its hash. The goal still follows when more is given, so a
+    /// proof counts again as long as all of its premises are given (decision d-64fe2d93).
+    static SHOWN: std::cell::RefCell<HashMap<u64, VecDeque<Shown>>> = std::cell::RefCell::default();
+}
+/// How many proofs are kept of each goal.
+const MOST_SHOWN: usize = 4;
+
+/// What has to be true for `e` to be.
+fn parts(e: &E, out: &mut Vec<E>) {
+    match e.op() {
+        Op::Bin(Bin::And, a, b) if e.width() == 1 => {
+            parts(a, out);
+            parts(b, out);
+        }
+        _ => out.push(e.clone()),
+    }
+}
+
+fn is_among(e: &E, given: &HashMap<u64, Vec<E>>) -> bool {
+    given.get(&e.hash()).is_some_and(|same| same.iter().any(|g| g.is_built_like(e)))
+}
+
+/// Whether `goal` was proven before from premises that are all in `given`.
+fn is_shown(goal: &E, given: &HashMap<u64, Vec<E>>) -> bool {
+    SHOWN.with_borrow(|shown| {
+        shown.get(&goal.hash()).is_some_and(|proofs| proofs.iter().any(|s| s.goal.is_built_like(goal) && s.premises.iter().all(|p| is_among(p, given))))
+    })
+}
+
+fn remember(goal: &E, premises: Vec<E>) {
+    SHOWN.with_borrow_mut(|shown| {
+        if shown.len() < MOST_HINTS || shown.contains_key(&goal.hash()) {
+            let proofs = shown.entry(goal.hash()).or_default();
+            proofs.push_front(Shown { goal: goal.clone(), premises });
+            proofs.truncate(MOST_SHOWN);
+        }
+    })
+}
 
 /// Decides about each goal whether it follows from what is given. This starts with few of the
 /// others, and adds those that a counterexample gets wrong, until there is a proof, which
@@ -485,9 +651,18 @@ pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<
     let property = |i: usize, chosen: &[usize]| {
         chosen.iter().fold(always.clone(), |all, other| all.and(&others[*other])).implies(&goals[i])
     };
-    let mut answers: Vec<Option<Result<Answer, String>>> = goals.iter().map(|_| None).collect();
+    let mut always_parts = vec![];
+    parts(always, &mut always_parts);
+    let mut by_hash: HashMap<u64, Vec<E>> = HashMap::new();
+    for e in always_parts.iter().chain(others) {
+        by_hash.entry(e.hash()).or_default().push(e.clone());
+    }
+    let mut answers: Vec<Option<Result<Answer, String>>> =
+        goals.iter().map(|g| is_shown(g, &by_hash).then_some(Ok(Answer::Proven))).collect();
+    let recalled = answers.iter().flatten().count();
     let mut waiting: VecDeque<usize> = (0..goals.len()).collect();
     let mut running = 0;
+    let mut tries = vec![0; goals.len()];
     // For the trace: how often Z3 was asked about each goal, and for how long in all.
     let (mut asked, mut spent) = (vec![0usize; goals.len()], vec![0f64; goals.len()]);
     let mut notes = vec![String::new(); goals.len()];
@@ -504,7 +679,10 @@ pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<
                 answers[i] = Some(Ok(Answer::Proven));
                 continue;
             }
-            let (question, tell) = (property.not().to_smt(), tell.clone());
+            let (mut question, tell) = (property.not().to_smt(), tell.clone());
+            if let seed @ 1.. = tries[i] {
+                question.text = format!("(set-option :smt.random_seed {seed})\n(set-option :sat.random_seed {seed})\n{}", question.text);
+            }
             let ints = translate(&property.not());
             scope.spawn(move || {
                 let began = std::time::Instant::now();
@@ -532,10 +710,17 @@ pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<
                 if hints.len() < MOST_HINTS || hints.contains_key(&key(i)) {
                     hints.insert(key(i), used);
                 }
+                remember(&goals[i], always_parts.iter().chain(chosen[i].iter().map(|other| &others[*other])).cloned().collect());
                 answers[i] = Some(Ok(Answer::Proven));
                 continue;
             }
             Ok(Some(env)) => env,
+            Err(e) if e.starts_with(UNDECIDED) && tries[i] < NEW_TRIES => {
+                tries[i] += 1;
+                chosen[i].clear();
+                waiting.push_front(i);
+                continue;
+            }
             Err(e) => {
                 answers[i] = Some(Err(e));
                 if stop {
@@ -570,6 +755,9 @@ pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<
         }
     });
     if std::env::var_os("RUSTLE_TRACE").is_some() {
+        if recalled > 0 {
+            eprintln!("    {recalled} of {} goals proven before", goals.len());
+        }
         for i in (0..goals.len()).filter(|i| spent[*i] >= 2.0) {
             let how = match &answers[i] {
                 Some(Ok(Answer::Proven)) => "proven".to_string(),
@@ -577,7 +765,7 @@ pub fn prove_goals(given: &Given, goals: &[E], seconds: u32, stop: bool) -> Vec<
                 Some(Err(why)) => why.clone(),
                 None => "undecided".to_string(),
             };
-            eprintln!("    goal {i}: {how}, asked {} times, {:.1} s, with {} of {} given; integers last: {}", asked[i], spent[i], chosen[i].len(), others.len(), notes[i]);
+            eprintln!("    goal {i}: {how}, asked {} times, {:.1} s, with {} of {} given, {} new tries; integers last: {}", asked[i], spent[i], chosen[i].len(), others.len(), tries[i], notes[i]);
         }
     }
     let missing = || Err("it was not decided whether this is right".to_string());
@@ -636,7 +824,7 @@ mod tests {
                 _ => a.eq(&b).not(),
             }
         }
-        let (mut proven, mut impossible) = (0, 0);
+        let (mut proven, mut impossible, mut by_cores) = (0, 0, 0);
         for _ in 0..400 {
             let parts = 1 + next(3);
             let question = (0..parts).fold(E::bool(true), |q, _| q.and(&test(&mut next)));
@@ -645,12 +833,16 @@ mod tests {
                 question.eval(&env) == Some(1)
             });
             impossible += !can_be_true as usize;
-            if translate(&question).is_some_and(|ints| in_integers(&ints)) {
+            let ints = translate(&question);
+            let core = ints.as_ref().is_some_and(by_core);
+            by_cores += core as usize;
+            if core || ints.as_ref().is_some_and(|ints| in_integers(ints, INT_TOTAL)) {
                 assert!(!can_be_true, "shown impossible in integers but can be true: {question:?}");
                 proven += 1;
             }
         }
-        eprintln!("{proven} of {impossible} impossible questions of 400 shown in integers");
+        eprintln!("{proven} of {impossible} impossible questions of 400 shown in integers, {by_cores} by their cores");
+        assert!(by_cores > 5, "only {by_cores} shown by their cores");
         assert!(proven > 10, "only {proven} of {impossible} impossible questions shown in integers");
     }
 
@@ -673,13 +865,50 @@ mod tests {
         }
     }
 
-    /// Z3 can't factor a product of two large primes in a second.
+    /// A proof counts again if all of its premises are given again, and only then.
+    #[test]
+    fn a_proof_needs_its_premises_again() {
+        let (x, y, z) = (E::var("x", 64), E::var("y", 64), E::var("z", 64));
+        let less = |a: &E, b: &E| a.ult(b);
+        let is_proven = |always: &E, others: &[E], goal: &E| {
+            let given = Given { always: always.clone(), others: others.to_vec() };
+            matches!(prove_goals(&given, std::slice::from_ref(goal), 10, false)[0], Ok(Answer::Proven))
+        };
+        let shown = |always: &E, others: &[E], goal: &E| {
+            let (mut all, mut given) = (others.to_vec(), HashMap::<u64, Vec<E>>::new());
+            parts(always, &mut all);
+            all.into_iter().for_each(|e| given.entry(e.hash()).or_default().push(e));
+            is_shown(goal, &given)
+        };
+        let (none, more) = (E::bool(true), less(&z, &E::konst(9, 64)));
+        let goal = less(&x, &z);
+        assert!(!shown(&less(&x, &y), &[less(&y, &z)], &goal));
+        assert!(is_proven(&less(&x, &y), &[less(&y, &z)], &goal));
+        // With all of its premises, wherever they are and whatever else there is.
+        assert!(shown(&less(&x, &y).and(&more), &[less(&y, &z)], &goal));
+        assert!(shown(&none, &[more.clone(), less(&y, &z), less(&x, &y)], &goal));
+        // Without one of them, with another in its place, and for other goals.
+        let y_most = E::konst(5, 64).ult(&y);
+        for (always, others, goal) in [
+            (less(&x, &y), vec![more.clone()], goal.clone()),
+            (none.clone(), vec![less(&y, &z)], goal.clone()),
+            (less(&x, &y), vec![less(&z, &y)], goal.clone()),
+            (less(&x, &y), vec![y_most], goal.clone()),
+            (less(&x, &y), vec![less(&y, &z)], less(&z, &x)),
+            (less(&x, &y), vec![less(&y, &z)], less(&x, &E::konst(3, 64))),
+        ] {
+            assert!(!shown(&always, &others, &goal));
+            assert!(!is_proven(&always, &others, &goal));
+        }
+    }
+
+    /// Z3 can't factor a product of two large primes in a second, with any of the seeds.
     #[test]
     fn what_is_too_hard_is_not_decided() {
-        let factor = |name: &str| E::var(name, 32).zext(64);
-        let product = E::konst(2_147_483_647 * 2_147_483_629, 64);
+        let factor = |name: &str| E::var(name, 62).zext(124);
+        let product = E::konst(((1 << 61) - 1) * ((1 << 59) - 55), 124);
         let (x, y) = (factor("x"), factor("y"));
-        let one = E::konst(1, 64);
+        let one = E::konst(1, 124);
         let is_prime = x.bin(Bin::Mul, &y).eq(&product).and(&one.ult(&x)).and(&one.ult(&y)).not();
         for stop in [false, true] {
             let answers = prove_goals(&nothing_given(), std::slice::from_ref(&is_prime), 1, stop);

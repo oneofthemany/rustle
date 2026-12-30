@@ -543,6 +543,11 @@ fn candidates(p: &Problem, positions: &[usize], stored: Vec<Term>, values: &[Val
             if !a.vars.is_empty() && xs.iter().zip(ys).all(|(x, y)| x + 1 < *y) {
                 push(Fact::Less(a.and(1), b.clone()), None);
             }
+            // One that was moved on before the other is at most one ahead of it.
+            let is_ahead = || xs.iter().zip(ys).any(|(x, y)| *x == y + 1);
+            if !a.vars.is_empty() && !b.vars.is_empty() && xs.iter().zip(ys).all(|(x, y)| *x <= y + 1) && is_ahead() && differ_any(xs, ys) {
+                push(Fact::AtMost(a.clone(), b.and(1)), None);
+            }
             // Where a heap's first child is, which no sum or difference says.
             if a.vars.len() == 1 && b.vars.len() == 1 && a.len == 0 && b.len == 0 && b.plus == 0 && differ_any(xs, ys) {
                 for c in [0, 1, -1] {
@@ -822,10 +827,33 @@ pub fn invariants(p: &Problem, at: u64) -> Result<(Vec<Head>, BTreeSet<u64>), St
                 }
             }
             let mut changed = BTreeSet::new();
+            // The candidates that Z3 didn't decide about, by head. With many wrong guesses around
+            // it may take too long, so they are asked about again when no guess is wrong any more (decision d-9f67f728).
+            let mut set_aside: BTreeSet<(usize, usize)> = BTreeSet::new();
             loop {
                 let heads: Vec<Head> = drafts.iter().map(|d| copy(&d.head)).collect();
                 let began = std::time::Instant::now();
-                let bad = wrong(p, from.map(|h| &heads[h]), &paths, &heads, SECONDS)?;
+                let later: Vec<About> = set_aside
+                    .iter()
+                    .filter_map(|(h, c)| Some(About::Fact(*h, drafts[*h].used.iter().position(|u| u == c)?)))
+                    .collect();
+                let (mut bad, undecided) = wrong(p, from.map(|h| &heads[h]), &paths, &heads, &later, SECONDS)?;
+                let (facts, others): (Vec<About>, Vec<About>) = undecided.into_iter().partition(|a| matches!(a, About::Fact(..)));
+                bad.extend(others);
+                if bad.is_empty() && later.is_empty() {
+                    // Without a proof, a guess is of no use.
+                    bad = facts;
+                } else {
+                    if std::env::var_os("RUSTLE_TRACE").is_some() && !(facts.is_empty() && later.is_empty()) {
+                        eprintln!("  set aside: {} and now {}", later.len(), facts.len());
+                    }
+                    if bad.is_empty() {
+                        // Now about those that were set aside, with only good guesses around.
+                        set_aside.clear();
+                        continue;
+                    }
+                    set_aside.extend(facts.iter().filter_map(|a| if let About::Fact(h, i) = a { Some((*h, drafts[*h].used[*i])) } else { None }));
+                }
                 if std::env::var_os("RUSTLE_TRACE").is_some() {
                     let place = from.map_or("start".into(), |h| p.describe(heads[h].pc));
                     eprintln!("round {rounds}, from {place}, {} paths, {:.1} s: wrong {bad:?}", paths.len(), began.elapsed().as_secs_f64());
@@ -916,6 +944,16 @@ fn copy(h: &Head) -> Head {
     Head { pc: h.pc, vars, fixed, shapes, facts: h.facts.clone(), measures: h.measures.clone() }
 }
 
+/// The variables that a fact compares with something. Any other can hold anything, such as what a
+/// call left in a register, however small it is in the samples (decision d-2fb213bb).
+fn has_facts(head: &Head) -> BTreeSet<usize> {
+    let compared = head.facts.iter().filter_map(|fact| match fact {
+        Fact::AtMost(a, b) | Fact::Less(a, b) => Some([a, b]),
+        _ => None,
+    });
+    compared.flatten().flat_map(|t| &t.vars).map(|(v, _)| *v).collect()
+}
+
 /// Measures that get smaller from each head to the next, for each head.
 fn measures(drafts: &[Draft], samples: &[Sample]) -> Option<Vec<Vec<Term>>> {
     // Each step from one head to the next: the heads, and the numbers of the arrivals at each.
@@ -936,7 +974,8 @@ fn measures(drafts: &[Draft], samples: &[Sample]) -> Option<Vec<Vec<Term>>> {
     let options: Vec<Vec<(Term, Vec<i64>)>> = drafts
         .iter()
         .map(|d| {
-            let of_values = |v: &usize| d.head.vars.get(*v).is_none_or(|v| v.kind != Kind::Value);
+            let known = has_facts(&d.head);
+            let of_values = |v: &usize| d.head.vars.get(*v).is_none_or(|var| var.kind != Kind::Value && known.contains(v));
             let count = d.head.vars.len() + d.head.fixed.len();
             let singles: Vec<Term> = (0..count).filter(of_values).map(Term::var).collect();
             let mut terms = singles.clone();
@@ -1031,4 +1070,62 @@ fn best(group: &[usize], steps: &Steps, options: &Options) -> Option<Vec<usize>>
         }
     }
     found.map(|f| f.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::Arch;
+
+    #[test]
+    fn a_measure_is_only_about_what_is_known() {
+        // Three positions on each arrival at one loop. The first gets smaller each time, but no fact
+        // is about it. Only the sum of the others does too.
+        let seen = [[9, 5, 1], [8, 4, 1], [7, 4, 0], [6, 3, 0]];
+        let state = State::unknown(Arch::Aarch64, "a");
+        let arrival = |vars: &[i64; 3]| Arrival {
+            state: state.clone(),
+            len: 9,
+            start: 0,
+            args: vec![],
+            elements: vec![],
+            original: vec![],
+            vars: vars.to_vec(),
+        };
+        let var = |r| Var { loc: Loc::Reg(r), kind: Kind::Position(Scale::Plain) };
+        let facts = vec![Fact::AtMost(Term::var(1), Term::len()), Fact::Less(Term::var(2), Term::var(1))];
+        let head = Head { pc: 4, vars: (0..3).map(var).collect(), fixed: vec![], shapes: vec![], facts, measures: vec![] };
+        let arrivals = seen.iter().map(arrival).collect();
+        let draft = Draft { head, shapes: vec![], candidates: vec![], arrivals, used: vec![], paths: None };
+        let arrivals = seen.iter().map(|_| (4, state.clone())).collect();
+        let sample = Sample { env: Default::default(), arrivals, start: 0, args: vec![], original: vec![] };
+        let found = measures(&[draft], &[sample]).expect("the sum of the last two gets smaller");
+        assert!(found[0].iter().all(|t| t.vars.iter().all(|(v, _)| *v != 0)), "{found:?}");
+    }
+
+    #[test]
+    fn a_position_may_be_one_ahead() {
+        let code = crate::code::Code::default();
+        let spec = crate::specs::SPECS.iter().find(|s| s.name == "quicksort").expect("it has a spec");
+        let problem = Problem::new(Arch::Aarch64, &code, spec, "a");
+        let is_guessed = |seen: &[[i64; 2]]| {
+            let arrival = |vars: &[i64; 2]| Arrival {
+                state: State::unknown(Arch::Aarch64, "a"),
+                len: 9,
+                start: 0,
+                args: vec![0; spec.params.len()],
+                elements: vec![0; 9],
+                original: vec![0; 9],
+                vars: vars.to_vec(),
+            };
+            let arrivals: Vec<Arrival> = seen.iter().map(arrival).collect();
+            let all = candidates(&problem, &[0, 1], vec![], &[], &arrivals, false);
+            all.iter().any(|c| matches!(&c.fact, Fact::AtMost(a, b) if *a == Term::var(0) && *b == Term::var(1).and(1)))
+        };
+        assert!(is_guessed(&[[1, 0], [1, 1], [2, 3]]));
+        // Never one ahead, two ahead, and always one ahead, which makes it the other one moved.
+        assert!(!is_guessed(&[[0, 0], [1, 1], [2, 3]]));
+        assert!(!is_guessed(&[[2, 0], [1, 1], [2, 3]]));
+        assert!(!is_guessed(&[[1, 0], [2, 1], [4, 3]]));
+    }
 }

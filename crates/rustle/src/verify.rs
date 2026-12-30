@@ -42,7 +42,7 @@ pub struct Problem<'a> {
 
 impl<'a> Problem<'a> {
     /// `prefix` names the garbage in registers and memory, which two programs must not share.
-    fn new(arch: Arch, code: &'a Code, spec: &'static Spec, prefix: &str) -> Problem<'a> {
+    pub fn new(arch: Arch, code: &'a Code, spec: &'static Spec, prefix: &str) -> Problem<'a> {
         let call = Call::unknown(spec);
         let mut entry = entry_state(arch, &call, prefix);
         entry.program = code.program.clone();

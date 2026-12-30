@@ -776,15 +776,16 @@ pub fn paths_from(p: &Problem, head: Option<&Head>, cuts: &BTreeSet<u64>) -> Res
     p.run((from.pc, from.state), Loops::Cut(cuts))
 }
 
-/// Which goals of these paths are wrong for the inputs that Z3 finds, if any. This only helps
-/// to improve a guess.
-pub fn wrong(p: &Problem, from: Option<&Head>, paths: &[Path], heads: &[Head], seconds: u32) -> Result<Vec<About>, String> {
+/// Which goals of these paths are wrong for the inputs that Z3 finds, and which it doesn't
+/// decide about in time, leaving out those in `later`. This only helps to improve a guess.
+pub fn wrong(p: &Problem, from: Option<&Head>, paths: &[Path], heads: &[Head], later: &[About], seconds: u32) -> Result<(Vec<About>, Vec<About>), String> {
     let from = start(p, from);
-    let mut all = vec![];
+    let (mut all, mut undecided) = (vec![], vec![]);
     for path in paths.iter().filter(|path| matches!(path.end, End::Cut(_))) {
         let Task { given, goals } = task(p, &from, path, heads, false)?;
         // What a call to itself needs doesn't depend on the guess, which can't make it true.
-        let goals: Vec<Goal> = goals.into_iter().filter(|g| !all.contains(&g.about) && !matches!(g.about, About::Call(_))).collect();
+        let is_asked = |about: &About| !all.contains(about) && !undecided.contains(about) && !later.contains(about) && !matches!(about, About::Call(_));
+        let goals: Vec<Goal> = goals.into_iter().filter(|g| is_asked(&g.about)).collect();
         let task = Task { given, goals };
         let began = std::time::Instant::now();
         if std::env::var_os("RUSTLE_TRACE").is_some() && !path.state.recursions.is_empty() {
@@ -805,12 +806,13 @@ pub fn wrong(p: &Problem, from: Option<&Head>, paths: &[Path], heads: &[Head], s
             match answer {
                 Ok(Answer::Proven) => {}
                 Ok(Answer::Refuted(_)) if goal.about == About::Other => return Err("a write is not of whole elements".into()),
-                // Without a proof, a guess is of no use.
-                Ok(Answer::Refuted(_)) | Err(_) => all.push(goal.about),
+                Ok(Answer::Refuted(_)) => all.push(goal.about),
+                Err(_) => undecided.push(goal.about),
             }
         }
     }
-    Ok(all)
+    undecided.retain(|about| !all.contains(about));
+    Ok((all, undecided))
 }
 
 /// Proves that a function with loops has the property. An error is why there is no proof,
